@@ -28,14 +28,19 @@ class PluginTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_login_saves_token_without_password(self):
-        self.plugin.api.request = lambda _path, _fields: {
-            "code": 200,
-            "data": {"token": "session-token"},
-        }
+        def request(path, _fields):
+            if path.endswith("/login"):
+                return {"code": 200, "data": {"token": "session-token"}}
+            return {"code": 200, "data": {"vip_is_stopped": 0}}
+
+        self.plugin.api.request = request
         result = asyncio.run(self.plugin.login("13800138000", "86", "password", "secret"))
         self.assertTrue(result["ok"])
         stored = json.loads(self.plugin.settings_path.read_text())
-        self.assertEqual(stored, {"account": "13800138000", "token": "session-token"})
+        self.assertEqual(stored, {
+            "account": "13800138000", "token": "session-token",
+            "accelerating": False, "time_paused": False,
+        })
         self.assertNotIn("secret", self.plugin.settings_path.read_text())
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
 
@@ -45,6 +50,29 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["account"]["logged_in"])
         self.assertEqual(json.loads(self.plugin.settings_path.read_text()), {})
+
+    def test_pause_time_uses_product_trigger(self):
+        seen = {}
+        self.plugin.state = {"account": "13800138000", "token": "session-token"}
+
+        def request(path, fields):
+            seen.update({"path": path, "fields": fields})
+            return {"code": 200}
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.set_time_paused(True))
+        self.assertTrue(result["ok"])
+        self.assertEqual(seen, {
+            "path": "/papi/product/trigger",
+            "fields": {"action": "stop", "token": "session-token"},
+        })
+        self.assertTrue(result["account"]["time_paused"])
+
+    def test_acceleration_does_not_report_success_without_tunnel(self):
+        self.plugin.state = {"account": "13800138000", "token": "session-token"}
+        result = asyncio.run(self.plugin.set_acceleration(True))
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["account"]["accelerating"])
 
     def test_rejects_invalid_phone_before_network(self):
         with self.assertRaises(ValueError):

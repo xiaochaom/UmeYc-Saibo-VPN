@@ -6,10 +6,11 @@ SteamOS Decky 插件形式的赛博加速器适配项目。
 
 ## 当前状态
 
-- 已实现 Decky 插件界面和验证码/密码登录流程。
+- 已实现 Decky 插件界面、验证码/密码登录、会员时长暂停/恢复和加速启停入口。
 - API 域名、路径和字段名来自用户提供的赛博 Windows 安装包。
 - API 请求签名规则、字段枚举和服务端响应码尚未在 SteamOS 上验证；登录失败时请保留错误提示。
-- 节点列表和 SteamOS 隧道尚未接入。安装包中的 Windows OpenVPN/TAP 与 Windows sing-tun 组件不能直接用于 SteamOS；包内另有 sing-box 核心，待确认接口返回配置后再接入 Linux TUN。
+- 会员时长暂停/恢复对应客户端的 `/papi/product/trigger` 操作，需在真实账号上验证。
+- 加速入口不会在没有真实 Linux 隧道时伪报成功。节点列表和 SteamOS 隧道尚未接入；安装包中的 Windows OpenVPN/TAP 与 Windows sing-tun 组件不能直接用于 SteamOS，待登录后确认线路响应再接入 Linux TUN。
 
 ## 构建
 

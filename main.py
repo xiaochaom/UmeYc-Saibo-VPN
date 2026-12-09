@@ -80,7 +80,94 @@ class Plugin:
     async def get_account(self):
         account = self.state.get("account", "")
         token = self.state.get("token", "")
-        return {"logged_in": bool(token), "account": account if token else ""}
+        return {
+            "logged_in": bool(token),
+            "account": account if token else "",
+            "time_paused": self.state.get("time_paused") if token else None,
+            "accelerating": self.state.get("accelerating") is True if token else False,
+        }
+
+    @staticmethod
+    def _success(result):
+        return result.get("code") in (0, 200, "0", "200")
+
+    @staticmethod
+    def _message(result, fallback):
+        return str(result.get("message") or fallback)[:240]
+
+    def _token(self):
+        token = self.state.get("token")
+        if not isinstance(token, str) or not token:
+            raise ValueError("请先登录赛博账号")
+        return token
+
+    async def _api(self, path, fields):
+        try:
+            return await asyncio.to_thread(self.api.request, path, fields)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}。赛博接口签名规则尚未验证。") from error
+
+    async def refresh_account(self):
+        token = self._token()
+        try:
+            result = await self._api("/papi/member/getServerTime", {"token": token})
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "account": await self.get_account()}
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if not self._success(result):
+            return {
+                "ok": False,
+                "message": self._message(result, "账号状态读取失败"),
+                "account": await self.get_account(),
+            }
+        stopped = data.get("vip_is_stopped")
+        if stopped in (True, 1, "1", "true"):
+            self.state["time_paused"] = True
+        elif stopped in (False, 0, "0", "false"):
+            self.state["time_paused"] = False
+        self._save()
+        return {"ok": True, "message": "账号状态已刷新。", "account": await self.get_account()}
+
+    async def set_time_paused(self, paused):
+        if type(paused) is not bool:
+            raise ValueError("暂停状态无效")
+        token = self._token()
+        try:
+            result = await self._api(
+                "/papi/product/trigger", {"action": "stop" if paused else "open", "token": token}
+            )
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "account": await self.get_account()}
+        if not self._success(result):
+            return {
+                "ok": False,
+                "message": self._message(result, "时长状态切换失败"),
+                "account": await self.get_account(),
+            }
+        self.state["time_paused"] = paused
+        self._save()
+        return {
+            "ok": True,
+            "message": "会员时长已暂停。" if paused else "会员时长已恢复。",
+            "account": await self.get_account(),
+        }
+
+    async def set_acceleration(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("加速状态无效")
+        self._token()
+        if not enabled:
+            if self.state.get("accelerating") is not True:
+                return {"ok": True, "message": "当前未启用加速。", "account": await self.get_account()}
+            self.state["accelerating"] = False
+            self._save()
+            return {"ok": True, "message": "加速已停止。", "account": await self.get_account()}
+        # Do not claim success until a Linux tunnel has actually been created.
+        return {
+            "ok": False,
+            "message": "尚未取得可用于 SteamOS 的线路配置，未启动加速隧道。请先刷新账号状态并完成线路验证。",
+            "account": await self.get_account(),
+        }
 
     async def request_login_code(self, phone, area_code="86"):
         if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone.strip()):
@@ -97,7 +184,7 @@ class Plugin:
             )
         except RuntimeError as error:
             return {"ok": False, "message": f"{error}。赛博接口签名规则尚未验证。"}
-        if result.get("code") in (0, 200, "0", "200"):
+        if self._success(result):
             return {"ok": True, "message": "验证码请求已提交，请查看短信。"}
         return {"ok": False, "message": str(result.get("message") or "验证码请求未成功")[:240]}
 
@@ -121,13 +208,18 @@ class Plugin:
             return {"ok": False, "message": f"{error}。赛博接口签名规则尚未验证。"}
         data = result.get("data") if isinstance(result.get("data"), dict) else {}
         token = data.get("token")
-        if result.get("code") in (0, 200, "0", "200") and isinstance(token, str) and token:
-            self.state = {"account": phone.strip(), "token": token}
+        if self._success(result) and isinstance(token, str) and token:
+            self.state = {"account": phone.strip(), "token": token, "accelerating": False}
             self._save()
-            return {"ok": True, "message": "登录成功。", "account": await self.get_account()}
+            refreshed = await self.refresh_account()
+            if refreshed["ok"]:
+                return {"ok": True, "message": "登录成功。", "account": refreshed["account"]}
+            return {"ok": True, "message": "登录成功，账号时长状态暂未读取。", "account": await self.get_account()}
         return {"ok": False, "message": str(result.get("message") or "登录未成功")[:240]}
 
     async def logout(self):
+        if self.state.get("accelerating") is True:
+            return {"ok": False, "message": "请先停止加速再退出登录。", "account": await self.get_account()}
         self.state = {}
         self._save()
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
