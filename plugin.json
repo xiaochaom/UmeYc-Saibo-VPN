@@ -1,0 +1,11 @@
+{
+  "name": "UmeYc-Saibo-VPN",
+  "author": "xiaochaom",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["network", "vpn", "saibo"],
+    "description": "Steam Deck 上的赛博加速器客户端。",
+    "image": ""
+  }
+}
