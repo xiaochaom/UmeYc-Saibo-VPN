@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import types
@@ -41,10 +43,11 @@ class PluginTests(unittest.TestCase):
         result = asyncio.run(self.plugin.get_qr_login_status(started["session_id"]))
         self.assertEqual(result["status"], "logged_in")
         stored = json.loads(self.plugin.settings_path.read_text())
-        self.assertEqual(stored, {
-            "account": "42", "token": "session-token",
-            "accelerating": False, "time_paused": False,
-        })
+        self.assertEqual(stored["account"], "42")
+        self.assertEqual(stored["token"], "session-token")
+        self.assertFalse(stored["accelerating"])
+        self.assertFalse(stored["time_paused"])
+        self.assertEqual(stored["client_uuid"], self.plugin.api.client_uuid)
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
 
     def test_logout_removes_session(self):
@@ -52,7 +55,10 @@ class PluginTests(unittest.TestCase):
         result = asyncio.run(self.plugin.logout())
         self.assertTrue(result["ok"])
         self.assertFalse(result["account"]["logged_in"])
-        self.assertEqual(json.loads(self.plugin.settings_path.read_text()), {})
+        self.assertEqual(
+            json.loads(self.plugin.settings_path.read_text()),
+            {"client_uuid": self.plugin.api.client_uuid},
+        )
 
     def test_pause_time_uses_product_trigger(self):
         seen = {}
@@ -84,6 +90,50 @@ class PluginTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    @staticmethod
+    def encrypt_data(value, timestamp_prefix=True):
+        raw = json.dumps(value, separators=(",", ":")).encode()
+        if timestamp_prefix:
+            raw = b"1796874393" + raw
+        count = (len(raw) + 3) // 4
+        padded = raw + b"\0" * (count * 4 - len(raw)) + struct.pack("<I", len(raw))
+        values = list(struct.unpack(f"<{count + 1}I", padded))
+        key = struct.unpack("<4I", module.SIGNING_KEY.encode())
+        rounds = 6 + 52 // len(values)
+        total = 0
+        last = values[-1]
+        for _ in range(rounds):
+            total = (total + 0x9E3779B9) & 0xFFFFFFFF
+            selector = (total >> 2) & 3
+            for index in range(len(values) - 1):
+                following = values[index + 1]
+                mixed = (
+                    (((last >> 5) ^ (following << 2)) + ((following >> 3) ^ (last << 4)))
+                    ^ ((total ^ following) + (key[(index & 3) ^ selector] ^ last))
+                ) & 0xFFFFFFFF
+                values[index] = (values[index] + mixed) & 0xFFFFFFFF
+                last = values[index]
+            following = values[0]
+            index = len(values) - 1
+            mixed = (
+                (((last >> 5) ^ (following << 2)) + ((following >> 3) ^ (last << 4)))
+                ^ ((total ^ following) + (key[(index & 3) ^ selector] ^ last))
+            ) & 0xFFFFFFFF
+            values[index] = (values[index] + mixed) & 0xFFFFFFFF
+            last = values[index]
+        encrypted = struct.pack(f"<{len(values)}I", *values)
+        return base64.b64encode(encrypted).decode()
+
+    def test_decrypts_saibo_xxtea_response(self):
+        expected = {"qrcode_url": "https://example.test/qr", "login_status": 0}
+        encrypted = self.encrypt_data(expected)
+        self.assertEqual(module.SaiboApi.decrypt_data(encrypted), expected)
+
+    def test_decrypts_response_without_timestamp_prefix(self):
+        expected = {"token": "session-token"}
+        encrypted = self.encrypt_data(expected, timestamp_prefix=False)
+        self.assertEqual(module.SaiboApi.decrypt_data(encrypted), expected)
+
     def test_request_adds_timestamp_and_signature(self):
         captured = {}
 
@@ -105,12 +155,17 @@ class ApiTests(unittest.TestCase):
         with patch.object(module.time, "time", return_value=1700000000), patch.object(
             module, "urlopen", side_effect=fake_open
         ):
-            result = module.SaiboApi().request("/papi/member/getWxlogin", {"sn": "test-session"})
+            result = module.SaiboApi("device-test-uuid").request(
+                "/papi/member/getWxlogin", {"sn": "test-session"}
+            )
         body = captured["request"].data.decode()
         self.assertEqual(result["code"], 200)
         self.assertIn("ts=1700000000", body)
         self.assertIn("sign=", body)
         self.assertEqual(captured["timeout"], module.REQUEST_TIMEOUT)
+        self.assertEqual(captured["request"].get_header("Clientuuid"), "device-test-uuid")
+        self.assertEqual(captured["request"].get_header("Version"), module.CLIENT_VERSION)
+        self.assertEqual(captured["request"].get_header("Clienttype"), "0")
 
 
 if __name__ == "__main__":

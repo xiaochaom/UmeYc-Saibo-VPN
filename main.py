@@ -2,11 +2,14 @@
 
 import hashlib
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
 import secrets
+import struct
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -21,12 +24,68 @@ API_SERVERS = (
 # These values and endpoint paths were recovered from the supplied Saibo
 # Windows installer. The request signing scheme still needs confirmation.
 SIGNING_KEY = "Vldd78plZWqAqSpH"
-CHANNEL = ""
+CLIENT_VERSION = "538"
 REQUEST_TIMEOUT = 12
 QR_SESSION_SECONDS = 300
 
 
 class SaiboApi:
+    def __init__(self, client_uuid):
+        self.client_uuid = client_uuid
+
+    @staticmethod
+    def decrypt_data(value):
+        """Decode the Base64 + XXTEA response format used by Saibo 5.3.8."""
+        if not isinstance(value, str) or not value:
+            raise ValueError("Missing encrypted API data")
+        try:
+            encrypted = base64.b64decode(value, validate=True)
+        except (ValueError, TypeError) as error:
+            raise ValueError("Invalid encrypted API data") from error
+        if len(encrypted) < 8 or len(encrypted) % 4:
+            raise ValueError("Invalid encrypted API data length")
+
+        values = list(struct.unpack(f"<{len(encrypted) // 4}I", encrypted))
+        key_bytes = SIGNING_KEY.encode("ascii")
+        key = struct.unpack("<4I", key_bytes)
+        count = len(values)
+        rounds = 6 + 52 // count
+        total = (rounds * 0x9E3779B9) & 0xFFFFFFFF
+        first = values[0]
+        while total:
+            selector = (total >> 2) & 3
+            for index in range(count - 1, 0, -1):
+                previous = values[index - 1]
+                mixed = (
+                    (((previous >> 5) ^ (first << 2)) + ((first >> 3) ^ (previous << 4)))
+                    ^ ((total ^ first) + (key[(index & 3) ^ selector] ^ previous))
+                ) & 0xFFFFFFFF
+                values[index] = (values[index] - mixed) & 0xFFFFFFFF
+                first = values[index]
+            previous = values[-1]
+            mixed = (
+                (((previous >> 5) ^ (first << 2)) + ((first >> 3) ^ (previous << 4)))
+                ^ ((total ^ first) + (key[selector] ^ previous))
+            ) & 0xFFFFFFFF
+            values[0] = (values[0] - mixed) & 0xFFFFFFFF
+            first = values[0]
+            total = (total - 0x9E3779B9) & 0xFFFFFFFF
+
+        decoded = struct.pack(f"<{count}I", *values)
+        length = values[-1]
+        if length > len(decoded) - 4 or length < len(decoded) - 7:
+            raise ValueError("Invalid decrypted API data length")
+        plaintext = decoded[:length]
+        if len(plaintext) >= 11 and plaintext[:10].isdigit() and plaintext[10:11] == b"{":
+            plaintext = plaintext[10:]
+        try:
+            result = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("Invalid decrypted API JSON") from error
+        if not isinstance(result, dict):
+            raise ValueError("Unexpected decrypted API response")
+        return result
+
     def request(self, path, fields):
         last_error = None
         for base in API_SERVERS:
@@ -39,8 +98,22 @@ class SaiboApi:
                 data=urlencode(payload).encode(),
                 headers={
                     "Accept": "application/json",
+                    "Userid": "0",
+                    "Clientuuid": self.client_uuid,
+                    "Version": CLIENT_VERSION,
+                    "Channel": "0",
+                    "Systype": "3",
+                    "Yychannelid": "0",
+                    "Yychannelsign": "0",
+                    "Apihost": base.removeprefix("https://"),
+                    "Lang": "zh-CN",
+                    "Computer": "SteamDeck",
+                    "Outerip": "0.0.0.0",
+                    "Innerip": "0.0.0.0",
+                    "Clientapp": "0",
+                    "Clienttype": "0",
                     "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Saibo/5.3.8 (SteamOS)",
+                    "User-Agent": "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
                 },
                 method="POST",
             )
@@ -63,7 +136,12 @@ class Plugin:
             self.state = state if isinstance(state, dict) else {}
         except (OSError, ValueError):
             self.state = {}
-        self.api = SaiboApi()
+        client_uuid = self.state.get("client_uuid")
+        if not isinstance(client_uuid, str) or not client_uuid:
+            client_uuid = str(uuid.uuid4())
+            self.state["client_uuid"] = client_uuid
+            self._save()
+        self.api = SaiboApi(client_uuid)
         self.qr_sessions = {}
 
     def _save(self):
@@ -90,7 +168,16 @@ class Plugin:
 
     @staticmethod
     def _success(result):
-        return result.get("code") in (0, 200, "0", "200")
+        return result.get("code") in (0, 200, 100100, "0", "200", "100100")
+
+    @staticmethod
+    def _data(result):
+        data = result.get("data")
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, str):
+            return SaiboApi.decrypt_data(data)
+        return {}
 
     @staticmethod
     def _message(result, fallback):
@@ -114,7 +201,10 @@ class Plugin:
             result = await self._api("/papi/member/getServerTime", {"token": token})
         except RuntimeError as error:
             return {"ok": False, "message": str(error), "account": await self.get_account()}
-        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        try:
+            data = self._data(result)
+        except ValueError:
+            data = {}
         if not self._success(result):
             return {
                 "ok": False,
@@ -195,7 +285,10 @@ class Plugin:
             result = await self._api("/papi/member/getWxlogin", {"sn": serial})
         except RuntimeError as error:
             return {"ok": False, "message": str(error)}
-        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        try:
+            data = self._data(result)
+        except ValueError:
+            return {"ok": False, "message": "二维码响应解密失败，请更新插件后重试。"}
         url = data.get("qrcode_url")
         if not self._success(result) or not isinstance(url, str) or not url.startswith(("https://", "http://")):
             return {"ok": False, "message": self._message(result, "二维码获取失败")}
@@ -217,7 +310,10 @@ class Plugin:
             result = await self._api("/papi/member/queryWxlogin", {"sn": session["serial"]})
         except RuntimeError as error:
             return {"ok": False, "status": "error", "message": str(error)}
-        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        try:
+            data = self._data(result)
+        except ValueError:
+            return {"ok": False, "status": "error", "message": "扫码状态响应解密失败。"}
         token = self._find_token(result)
         if not token and data.get("member_id"):
             exchange = {
@@ -228,12 +324,21 @@ class Plugin:
                 exchanged = await self._api("/papi/member/wxScanLogin", exchange)
             except RuntimeError as error:
                 return {"ok": False, "status": "error", "message": str(error)}
-            token = self._find_token(exchanged)
+            try:
+                exchanged_data = self._data(exchanged)
+            except ValueError:
+                exchanged_data = {}
+            token = self._find_token(exchanged_data) or self._find_token(exchanged)
             if not token and not self._success(exchanged):
                 return {"ok": False, "status": "error", "message": self._message(exchanged, "扫码登录失败")}
         if token:
             account = str(data.get("objects") or data.get("member_id") or "赛博账号")
-            self.state = {"account": account, "token": token, "accelerating": False}
+            self.state = {
+                "client_uuid": self.api.client_uuid,
+                "account": account,
+                "token": token,
+                "accelerating": False,
+            }
             self._save()
             self.qr_sessions.pop(session_id, None)
             refreshed = await self.refresh_account()
@@ -258,7 +363,7 @@ class Plugin:
     async def logout(self):
         if self.state.get("accelerating") is True:
             return {"ok": False, "message": "请先停止加速再退出登录。", "account": await self.get_account()}
-        self.state = {}
+        self.state = {"client_uuid": self.api.client_uuid}
         self._save()
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
