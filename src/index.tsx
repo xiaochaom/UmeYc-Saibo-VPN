@@ -26,12 +26,43 @@ function SaiboPanel() {
   const [account, setAccount] = useState<Account>({ logged_in: false });
   const [sessionId, setSessionId] = useState("");
   const [qrImage, setQrImage] = useState("");
+  const [qrObjectUrl, setQrObjectUrl] = useState("");
+  const [qrLoaded, setQrLoaded] = useState(false);
+  const [qrLoadFailed, setQrLoadFailed] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     void getAccount().then(setAccount).catch(() => setMessage("读取账号状态失败。"));
   }, []);
+
+  useEffect(() => {
+    if (!qrImage) {
+      setQrObjectUrl("");
+      setQrLoaded(false);
+      setQrLoadFailed(false);
+      return;
+    }
+    try {
+      const [header, encoded] = qrImage.split(",", 2);
+      const mediaType = header.match(/^data:([^;]+);base64$/)?.[1];
+      if (!mediaType || !encoded) throw new Error("invalid image data");
+      const binary = window.atob(encoded);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      const objectUrl = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+      setQrObjectUrl(objectUrl);
+      setQrLoaded(false);
+      setQrLoadFailed(false);
+      return () => URL.revokeObjectURL(objectUrl);
+    } catch {
+      setQrObjectUrl("");
+      setQrLoaded(false);
+      setQrLoadFailed(true);
+    }
+  }, [qrImage]);
 
   useEffect(() => {
     if (!sessionId || account.logged_in) return;
@@ -125,13 +156,29 @@ function SaiboPanel() {
   return (
     <PanelSection title="赛博账号扫码登录">
       <div>使用微信扫描二维码完成登录。登录令牌仅保存在这台 Steam Deck 上。</div>
-      {qrImage && (
-        <img
-          src={qrImage}
-          alt="微信登录二维码"
-          style={{ display: "block", width: "240px", height: "240px", margin: "12px auto" }}
-        />
+      {qrObjectUrl && (
+        <div style={{ width: "100%", padding: "12px 0", textAlign: "center" }}>
+          <img
+            src={qrObjectUrl}
+            alt="微信登录二维码"
+            onLoad={() => setQrLoaded(true)}
+            onError={() => setQrLoadFailed(true)}
+            style={{
+              display: "block",
+              width: "min(100%, 280px)",
+              height: "auto",
+              aspectRatio: "1 / 1",
+              objectFit: "contain",
+              margin: "0 auto",
+              background: "white",
+            }}
+          />
+          <div style={{ marginTop: "6px", fontSize: "12px" }}>
+            {qrLoaded ? "二维码已加载，请用微信扫描。" : "正在显示二维码…"}
+          </div>
+        </div>
       )}
+      {qrLoadFailed && <div role="alert">二维码图片显示失败，请点击刷新二维码。</div>}
       <ButtonItem layout="below" disabled={busy} onClick={() => void createQr()}>
         {qrImage ? "刷新二维码" : "获取登录二维码"}
       </ButtonItem>
