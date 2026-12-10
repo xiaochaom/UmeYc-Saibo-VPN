@@ -2,7 +2,6 @@ import { callable, definePlugin } from "@decky/api";
 import { ButtonItem, PanelSection } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { FaShieldAlt } from "react-icons/fa";
-import { QrCode } from "./qr-code";
 
 type Account = {
   logged_in: boolean;
@@ -11,7 +10,7 @@ type Account = {
   accelerating?: boolean;
 };
 type Result = { ok: boolean; message: string; account?: Account };
-type QrSession = { ok: boolean; message: string; session_id?: string; url?: string };
+type QrSession = { ok: boolean; message: string; session_id?: string; image?: string };
 type QrStatus = Result & { status: "waiting" | "scanned" | "logged_in" | "expired" | "error" };
 
 const getAccount = callable<[], Account>("get_account");
@@ -26,7 +25,7 @@ const setAcceleration = callable<[boolean], Result>("set_acceleration");
 function SaiboPanel() {
   const [account, setAccount] = useState<Account>({ logged_in: false });
   const [sessionId, setSessionId] = useState("");
-  const [qrUrl, setQrUrl] = useState("");
+  const [qrImage, setQrImage] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -44,7 +43,7 @@ function SaiboPanel() {
         if (result.account) setAccount(result.account);
         if (["logged_in", "expired", "error"].includes(result.status)) {
           setSessionId("");
-          setQrUrl("");
+          setQrImage("");
         }
       }).catch(() => setMessage("查询扫码状态失败。"));
     }, 2000);
@@ -62,7 +61,7 @@ function SaiboPanel() {
       const result = await startQrLogin();
       setMessage(result.message);
       setSessionId(result.session_id || "");
-      setQrUrl(result.url || "");
+      setQrImage(result.image || "");
     } catch {
       setMessage("二维码获取失败，请检查网络后重试。");
     } finally {
@@ -126,9 +125,15 @@ function SaiboPanel() {
   return (
     <PanelSection title="赛博账号扫码登录">
       <div>使用微信扫描二维码完成登录。登录令牌仅保存在这台 Steam Deck 上。</div>
-      {qrUrl && <QrCode value={qrUrl} />}
+      {qrImage && (
+        <img
+          src={qrImage}
+          alt="微信登录二维码"
+          style={{ display: "block", width: "240px", height: "240px", margin: "12px auto" }}
+        />
+      )}
       <ButtonItem layout="below" disabled={busy} onClick={() => void createQr()}>
-        {qrUrl ? "刷新二维码" : "获取登录二维码"}
+        {qrImage ? "刷新二维码" : "获取登录二维码"}
       </ButtonItem>
       {message && <div role="status">{message}</div>}
     </PanelSection>

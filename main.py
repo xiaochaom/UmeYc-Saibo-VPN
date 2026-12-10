@@ -3,6 +3,7 @@
 import hashlib
 import asyncio
 import base64
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import struct
 import time
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 import decky
@@ -29,6 +30,22 @@ CLIENT_VERSION = "538"
 REQUEST_TIMEOUT = 12
 QR_SESSION_SECONDS = 300
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
+WECHAT_QR_HOST = "open.weixin.qq.com"
+WECHAT_QR_PATH = "/connect/qrcode/"
+
+
+class WechatQrParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.source = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.source or tag.lower() != "img":
+            return
+        attributes = dict(attrs)
+        classes = set(attributes.get("class", "").split())
+        if "js_qrcode_img" in classes and attributes.get("src"):
+            self.source = attributes["src"]
 
 
 class SaiboApi:
@@ -90,6 +107,48 @@ class SaiboApi:
         if not isinstance(result, dict):
             raise ValueError("Unexpected decrypted API response")
         return result
+
+    def fetch_wechat_qr_image(self, page_url):
+        parsed_page = urlparse(page_url)
+        if parsed_page.scheme != "https" or parsed_page.hostname != WECHAT_QR_HOST:
+            raise ValueError("Invalid WeChat login page URL")
+        page_request = Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urlopen(
+                page_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context
+            ) as response:
+                page = response.read(1024 * 1024).decode("utf-8", "replace")
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise RuntimeError("无法读取微信登录页面") from error
+
+        parser = WechatQrParser()
+        parser.feed(page)
+        if not parser.source:
+            raise ValueError("WeChat QR image was not found")
+        image_url = urljoin(page_url, parser.source)
+        parsed_image = urlparse(image_url)
+        if (
+            parsed_image.scheme != "https"
+            or parsed_image.hostname != WECHAT_QR_HOST
+            or not parsed_image.path.startswith(WECHAT_QR_PATH)
+        ):
+            raise ValueError("Unexpected WeChat QR image URL")
+
+        image_request = Request(
+            image_url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": page_url},
+        )
+        try:
+            with urlopen(
+                image_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context
+            ) as response:
+                content_type = response.headers.get_content_type()
+                image = response.read(512 * 1024)
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise RuntimeError("无法下载微信登录二维码") from error
+        if content_type not in ("image/png", "image/jpeg") or not image:
+            raise ValueError("Unexpected WeChat QR image response")
+        return f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}"
 
     def request(self, path, fields):
         last_error = None
@@ -299,13 +358,17 @@ class Plugin:
         url = data.get("qrcode_url")
         if not self._success(result) or not isinstance(url, str) or not url.startswith(("https://", "http://")):
             return {"ok": False, "message": self._message(result, "二维码获取失败")}
+        try:
+            image = await asyncio.to_thread(self.api.fetch_wechat_qr_image, url)
+        except (RuntimeError, ValueError):
+            return {"ok": False, "message": "微信登录二维码解析失败，请刷新后重试。"}
         self.qr_sessions[session_id] = {
             "serial": serial,
             "expires": time.monotonic() + QR_SESSION_SECONDS,
         }
         return {
             "ok": True, "message": "请使用微信扫描二维码。",
-            "session_id": session_id, "url": url,
+            "session_id": session_id, "image": image,
         }
 
     async def get_qr_login_status(self, session_id):

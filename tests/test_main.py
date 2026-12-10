@@ -38,8 +38,11 @@ class PluginTests(unittest.TestCase):
             return {"code": 200, "data": {"vip_is_stopped": 0}}
 
         self.plugin.api.request = request
+        self.plugin.api.fetch_wechat_qr_image = lambda _url: "data:image/png;base64,cXJjb2Rl"
         started = asyncio.run(self.plugin.start_qr_login())
         self.assertTrue(started["ok"])
+        self.assertEqual(started["image"], "data:image/png;base64,cXJjb2Rl")
+        self.assertNotIn("url", started)
         result = asyncio.run(self.plugin.get_qr_login_status(started["session_id"]))
         self.assertEqual(result["status"], "logged_in")
         stored = json.loads(self.plugin.settings_path.read_text())
@@ -133,6 +136,70 @@ class ApiTests(unittest.TestCase):
         expected = {"token": "session-token"}
         encrypted = self.encrypt_data(expected, timestamp_prefix=False)
         self.assertEqual(module.SaiboApi.decrypt_data(encrypted), expected)
+
+    def test_extracts_real_wechat_qr_image_instead_of_encoding_page_url(self):
+        captured = []
+
+        class Headers:
+            @staticmethod
+            def get_content_type():
+                return "image/png"
+
+        class Response:
+            def __init__(self, body, content_type=None):
+                self.body = body
+                self.headers = Headers() if content_type else None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return self.body
+
+        page = b'''<html><body><img class="js_qrcode_img web_qrcode_img"
+            src="/connect/qrcode/test-wechat-uuid"></body></html>'''
+
+        def fake_open(request, timeout, context):
+            captured.append(request)
+            if len(captured) == 1:
+                return Response(page)
+            return Response(b"png-image-bytes", "image/png")
+
+        api = module.SaiboApi("device-test-uuid")
+        with patch.object(module, "urlopen", side_effect=fake_open):
+            image = api.fetch_wechat_qr_image(
+                "https://open.weixin.qq.com/connect/qrconnect?appid=test"
+            )
+
+        self.assertEqual(image, "data:image/png;base64,cG5nLWltYWdlLWJ5dGVz")
+        self.assertEqual(captured[1].full_url, "https://open.weixin.qq.com/connect/qrcode/test-wechat-uuid")
+        self.assertEqual(captured[1].get_header("Referer"), captured[0].full_url)
+
+    def test_rejects_qr_image_from_unexpected_host(self):
+        class Response:
+            headers = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b'<img class="js_qrcode_img" src="https://evil.test/qr.png">'
+
+        api = module.SaiboApi("device-test-uuid")
+        with patch.object(module, "urlopen", return_value=Response()):
+            with self.assertRaisesRegex(ValueError, "Unexpected WeChat QR image URL"):
+                api.fetch_wechat_qr_image("https://open.weixin.qq.com/connect/qrconnect")
+
+    def test_rejects_unexpected_wechat_login_page_host(self):
+        api = module.SaiboApi("device-test-uuid")
+        with self.assertRaisesRegex(ValueError, "Invalid WeChat login page URL"):
+            api.fetch_wechat_qr_image("https://example.test/connect/qrconnect")
 
     def test_request_adds_timestamp_and_signature(self):
         captured = {}
