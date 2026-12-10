@@ -3,10 +3,10 @@
 import hashlib
 import asyncio
 import base64
-from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import struct
@@ -32,20 +32,6 @@ QR_SESSION_SECONDS = 300
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
 WECHAT_QR_HOST = "open.weixin.qq.com"
 WECHAT_QR_PATH = "/connect/qrcode/"
-
-
-class WechatQrParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.source = None
-
-    def handle_starttag(self, tag, attrs):
-        if self.source or tag.lower() != "img":
-            return
-        attributes = dict(attrs)
-        classes = set(attributes.get("class", "").split())
-        if "js_qrcode_img" in classes and attributes.get("src"):
-            self.source = attributes["src"]
 
 
 class SaiboApi:
@@ -121,11 +107,21 @@ class SaiboApi:
         except (HTTPError, URLError, TimeoutError, OSError) as error:
             raise RuntimeError("无法读取微信登录页面") from error
 
-        parser = WechatQrParser()
-        parser.feed(page)
-        if not parser.source:
+        image_source = None
+        for tag in re.findall(r"<img\b[^>]*>", page, re.IGNORECASE):
+            attributes = {
+                name.lower(): value
+                for name, _quote, value in re.findall(
+                    r'''([\w:-]+)\s*=\s*(["'])(.*?)\2''', tag, re.DOTALL
+                )
+            }
+            if "js_qrcode_img" in attributes.get("class", "").split():
+                image_source = attributes.get("src")
+                if image_source:
+                    break
+        if not image_source:
             raise ValueError("WeChat QR image was not found")
-        image_url = urljoin(page_url, parser.source)
+        image_url = urljoin(page_url, image_source)
         parsed_image = urlparse(image_url)
         if (
             parsed_image.scheme != "https"
