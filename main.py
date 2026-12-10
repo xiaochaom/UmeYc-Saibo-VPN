@@ -322,23 +322,6 @@ class Plugin:
             "account": await self.get_account(),
         }
 
-    @staticmethod
-    def _find_token(value):
-        if isinstance(value, dict):
-            token = value.get("token")
-            if isinstance(token, str) and token:
-                return token
-            for child in value.values():
-                found = Plugin._find_token(child)
-                if found:
-                    return found
-        elif isinstance(value, list):
-            for child in value:
-                found = Plugin._find_token(child)
-                if found:
-                    return found
-        return None
-
     async def start_qr_login(self):
         await self._clear_qr_sessions()
         session_id = secrets.token_urlsafe(24)
@@ -380,29 +363,27 @@ class Plugin:
             data = self._data(result)
         except ValueError:
             return {"ok": False, "status": "error", "message": "扫码状态响应解密失败。"}
-        token = self._find_token(result)
-        if not token and data.get("member_id"):
-            exchange = {
-                "member_id": str(data.get("member_id", "")),
-                "objects": str(data.get("objects") or data.get("wx_openid") or ""),
+        if not self._success(result):
+            return {
+                "ok": False,
+                "status": "error",
+                "message": self._message(result, "扫码状态查询失败"),
             }
-            try:
-                exchanged = await self._api("/papi/member/wxScanLogin", exchange)
-            except RuntimeError as error:
-                return {"ok": False, "status": "error", "message": str(error)}
-            try:
-                exchanged_data = self._data(exchanged)
-            except ValueError:
-                exchanged_data = {}
-            token = self._find_token(exchanged_data) or self._find_token(exchanged)
-            if not token and not self._success(exchanged):
-                return {"ok": False, "status": "error", "message": self._message(exchanged, "扫码登录失败")}
-        if token:
-            account = str(data.get("objects") or data.get("member_id") or "赛博账号")
+
+        login_status = data.get("login_status")
+        if login_status in (2, "2"):
+            member_id = data.get("member_id")
+            credential = data.get("objects")
+            if member_id in (None, "") or not isinstance(credential, str) or not credential:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "message": "扫码登录成功，但服务器未返回完整账号凭据。请刷新二维码重试。",
+                }
             self.state = {
                 "client_uuid": self.api.client_uuid,
-                "account": account,
-                "token": token,
+                "account": str(member_id),
+                "token": credential,
                 "accelerating": False,
             }
             self._save()
@@ -412,9 +393,14 @@ class Plugin:
                 "ok": True, "status": "logged_in", "message": "扫码登录成功。",
                 "account": refreshed.get("account", await self.get_account()),
             }
-        login_status = data.get("login_status")
-        if login_status in (1, "1", "scanned", "confirmed"):
+        if login_status in (1, "1"):
             return {"ok": True, "status": "scanned", "message": "已扫码，请在手机上确认登录。"}
+        if login_status in (3, "3"):
+            return {
+                "ok": True,
+                "status": "scanned",
+                "message": "微信授权已完成，正在等待赛博账号确认。",
+            }
         return {"ok": True, "status": "waiting", "message": "等待扫码登录。"}
 
     async def cancel_qr_login(self, session_id):

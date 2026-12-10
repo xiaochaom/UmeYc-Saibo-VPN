@@ -29,12 +29,19 @@ class PluginTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_qr_login_saves_token(self):
+    def test_qr_login_status_two_saves_official_credential(self):
         def request(path, _fields):
             if path.endswith("getWxlogin"):
                 return {"code": 200, "data": {"qrcode_url": "https://example.test/qr"}}
             if path.endswith("queryWxlogin"):
-                return {"code": 200, "data": {"token": "session-token", "member_id": 42}}
+                return {
+                    "code": 100100,
+                    "data": {
+                        "login_status": 2,
+                        "member_id": 42,
+                        "objects": "session-token",
+                    },
+                }
             return {"code": 200, "data": {"vip_is_stopped": 0}}
 
         self.plugin.api.request = request
@@ -52,6 +59,53 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(stored["time_paused"])
         self.assertEqual(stored["client_uuid"], self.plugin.api.client_uuid)
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
+
+    def test_qr_login_status_zero_waits(self):
+        self.plugin.qr_sessions["waiting"] = {"serial": "abc", "expires": float("inf")}
+        self.plugin.api.request = lambda _path, _fields: {
+            "code": 100100,
+            "data": {"login_status": 0},
+        }
+        result = asyncio.run(self.plugin.get_qr_login_status("waiting"))
+        self.assertEqual(result["status"], "waiting")
+        self.assertFalse(asyncio.run(self.plugin.get_account())["logged_in"])
+
+    def test_qr_login_status_one_reports_scanned(self):
+        self.plugin.qr_sessions["scanned"] = {"serial": "abc", "expires": float("inf")}
+        self.plugin.api.request = lambda _path, _fields: {
+            "code": 100100,
+            "data": {"login_status": 1},
+        }
+        result = asyncio.run(self.plugin.get_qr_login_status("scanned"))
+        self.assertEqual(result["status"], "scanned")
+        self.assertIn("确认", result["message"])
+
+    def test_qr_login_status_three_does_not_store_wechat_identifiers(self):
+        self.plugin.qr_sessions["authorized"] = {"serial": "abc", "expires": float("inf")}
+        self.plugin.api.request = lambda _path, _fields: {
+            "code": 100100,
+            "data": {
+                "login_status": 3,
+                "wx_openid": "private-openid",
+                "unionid": "private-unionid",
+            },
+        }
+        result = asyncio.run(self.plugin.get_qr_login_status("authorized"))
+        self.assertEqual(result["status"], "scanned")
+        stored = json.loads(self.plugin.settings_path.read_text())
+        self.assertNotIn("wx_openid", stored)
+        self.assertNotIn("unionid", stored)
+        self.assertNotIn("token", stored)
+
+    def test_qr_login_status_two_rejects_missing_credential(self):
+        self.plugin.qr_sessions["incomplete"] = {"serial": "abc", "expires": float("inf")}
+        self.plugin.api.request = lambda _path, _fields: {
+            "code": 100100,
+            "data": {"login_status": 2, "member_id": 42},
+        }
+        result = asyncio.run(self.plugin.get_qr_login_status("incomplete"))
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(asyncio.run(self.plugin.get_account())["logged_in"])
 
     def test_logout_removes_session(self):
         self.plugin.state = {"account": "13800138000", "token": "session-token"}
