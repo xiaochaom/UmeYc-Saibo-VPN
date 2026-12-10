@@ -236,7 +236,11 @@ class Plugin:
             return {"ok": False, "message": str(error)}
         if not self._success(result):
             return {"ok": False, "message": self._message(result, "验证码发送失败")}
-        return {"ok": True, "message": "验证码已发送，请查看短信。"}
+        server_message = self._message(result, "验证码已经发送成功")
+        return {
+            "ok": True,
+            "message": f"赛博服务器返回：{server_message}。若未收到，请检查号码和短信拦截后再重试。",
+        }
 
     async def login_with_code(self, account, code, area_code="86"):
         account, _area_code = self._validate_login(account, area_code)

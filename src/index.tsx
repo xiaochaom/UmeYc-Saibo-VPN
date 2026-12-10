@@ -24,6 +24,7 @@ type Game = {
   server_name: string;
 };
 type GameCatalog = { ok: boolean; message: string; games: Game[] };
+type CodeRequestState = "idle" | "sending" | "sent" | "error";
 
 const getAccount = callable<[], Account>("get_account");
 const sendLoginCode = callable<[string, string], Result>("send_login_code");
@@ -52,6 +53,8 @@ function SaiboPanel() {
   const [areaCode, setAreaCode] = useState("86");
   const [code, setCode] = useState("");
   const [codeCountdown, setCodeCountdown] = useState(0);
+  const [codeRequestState, setCodeRequestState] = useState<CodeRequestState>("idle");
+  const [codeMessage, setCodeMessage] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [games, setGames] = useState<Game[]>([]);
@@ -88,8 +91,25 @@ function SaiboPanel() {
   async function requestCode() {
     const normalizedPhone = phone.replace(/\s+/g, "");
     const normalizedAreaCode = areaCode.replace(/^\+/, "").trim();
-    const ok = await run(() => sendLoginCode(normalizedPhone, normalizedAreaCode));
-    if (ok) setCodeCountdown(60);
+    setBusy(true);
+    setMessage("");
+    setCodeRequestState("sending");
+    setCodeMessage("请求已触发，正在联系赛博短信服务…");
+    try {
+      const result = await sendLoginCode(normalizedPhone, normalizedAreaCode);
+      setCodeMessage(result.message);
+      if (result.ok) {
+        setCodeRequestState("sent");
+        setCodeCountdown(60);
+      } else {
+        setCodeRequestState("error");
+      }
+    } catch (error) {
+      setCodeRequestState("error");
+      setCodeMessage(error instanceof Error ? error.message : "短信请求失败，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function submitLogin() {
@@ -217,8 +237,24 @@ function SaiboPanel() {
         disabled={busy || codeCountdown > 0 || phone.replace(/\s+/g, "").length < 5}
         onClick={() => void requestCode()}
       >
-        {codeCountdown > 0 ? `${codeCountdown} 秒后可重新获取` : "获取短信验证码"}
+        {codeRequestState === "sending"
+          ? "正在发送短信…"
+          : codeCountdown > 0
+            ? `已触发发送 · ${codeCountdown} 秒后可重试`
+            : "获取短信验证码"}
       </ButtonItem>
+      {codeMessage && (
+        <div
+          role={codeRequestState === "error" ? "alert" : "status"}
+          style={{
+            marginTop: "6px",
+            color: codeRequestState === "error" ? "#ff8080" : "#8fe388",
+            fontSize: "13px",
+          }}
+        >
+          {codeMessage}
+        </div>
+      )}
       <div style={{ marginTop: "8px" }}>
         <TextField
           label="短信验证码"

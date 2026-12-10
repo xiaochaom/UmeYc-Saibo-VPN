@@ -85,6 +85,7 @@ class PluginTests(unittest.TestCase):
         self.plugin.api.request = request
         result = asyncio.run(self.plugin.send_login_code("13800138000", "+86"))
         self.assertTrue(result["ok"])
+        self.assertIn("赛博服务器返回", result["message"])
         self.assertEqual(seen, {
             "path": "/mac/member/sendCode",
             "fields": {"areacode": "86", "objects": "13800138000", "type": "11"},
