@@ -385,6 +385,32 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(captured["request"].get_header("Clientuuid"), "device-test-uuid")
         self.assertEqual(captured["request"].get_header("Version"), module.CLIENT_VERSION)
         self.assertEqual(captured["request"].get_header("Clienttype"), "0")
+        self.assertEqual(captured["request"].get_header("Systype"), "3")
+        self.assertEqual(captured["request"].get_header("Userid"), "0")
+
+    def test_authenticated_request_uses_windows_account_headers(self):
+        captured = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b'{"code":100100}'
+
+        def fake_open(request, timeout, context):
+            captured["request"] = request
+            return Response()
+
+        api = module.SaiboApi("device-test-uuid", "42")
+        with patch.object(module, "urlopen", side_effect=fake_open):
+            api.request("/papi/member/getServerTime", {"token": "real-api-token"})
+
+        self.assertEqual(captured["request"].get_header("Systype"), "0")
+        self.assertEqual(captured["request"].get_header("Userid"), "42")
 
 
 if __name__ == "__main__":

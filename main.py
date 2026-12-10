@@ -39,8 +39,9 @@ SAIBO_WECHAT_CALLBACK_PATH = "/nwxbind.html"
 
 
 class SaiboApi:
-    def __init__(self, client_uuid):
+    def __init__(self, client_uuid, user_id="0"):
         self.client_uuid = client_uuid
+        self.user_id = str(user_id or "0")
         self.ssl_context = ssl.create_default_context(
             cafile=SYSTEM_CA_FILE if Path(SYSTEM_CA_FILE).is_file() else None
         )
@@ -224,6 +225,7 @@ class SaiboApi:
         last_error = None
         for base in API_SERVERS:
             payload = dict(fields)
+            authenticated = bool(payload.get("token"))
             payload["ts"] = str(int(time.time()))
             canonical = urlencode(sorted(payload.items()))
             payload["sign"] = hashlib.md5((canonical + SIGNING_KEY).encode()).hexdigest()
@@ -232,11 +234,11 @@ class SaiboApi:
                 data=urlencode(payload).encode(),
                 headers={
                     "Accept": "application/json",
-                    "Userid": "0",
+                    "Userid": self.user_id if authenticated else "0",
                     "Clientuuid": self.client_uuid,
                     "Version": CLIENT_VERSION,
                     "Channel": "0",
-                    "Systype": "3",
+                    "Systype": "0" if authenticated else "3",
                     "Yychannelid": "0",
                     "Yychannelsign": "0",
                     "Apihost": base.removeprefix("https://"),
@@ -277,7 +279,7 @@ class Plugin:
             client_uuid = str(uuid.uuid4())
             self.state["client_uuid"] = client_uuid
             self._save()
-        self.api = SaiboApi(client_uuid)
+        self.api = SaiboApi(client_uuid, self.state.get("account", "0"))
         self.qr_sessions = {}
         self.qr_tasks = {}
 
@@ -365,6 +367,7 @@ class Plugin:
             "credential_source": "token",
             "accelerating": False,
         })
+        self.api.user_id = account
         self._save()
         return await self.refresh_account()
 
@@ -539,6 +542,7 @@ class Plugin:
                 "credential_source": "token",
                 "accelerating": False,
             }
+            self.api.user_id = account
             self._save()
             self.qr_sessions.pop(session_id, None)
             refreshed = await self.refresh_account()
@@ -579,6 +583,7 @@ class Plugin:
         if self.state.get("accelerating") is True:
             return {"ok": False, "message": "请先停止加速再退出登录。", "account": await self.get_account()}
         self.state = {"client_uuid": self.api.client_uuid}
+        self.api.user_id = "0"
         self._save()
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
