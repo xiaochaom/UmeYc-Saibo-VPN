@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import struct
 import time
 import uuid
@@ -22,16 +23,20 @@ API_SERVERS = (
     "https://api7.new.fnjiasu.com.cn",
 )
 # These values and endpoint paths were recovered from the supplied Saibo
-# Windows installer. The request signing scheme still needs confirmation.
+# Windows installer and verified against the live QR-login endpoint.
 SIGNING_KEY = "Vldd78plZWqAqSpH"
 CLIENT_VERSION = "538"
 REQUEST_TIMEOUT = 12
 QR_SESSION_SECONDS = 300
+SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
 
 
 class SaiboApi:
     def __init__(self, client_uuid):
         self.client_uuid = client_uuid
+        self.ssl_context = ssl.create_default_context(
+            cafile=SYSTEM_CA_FILE if Path(SYSTEM_CA_FILE).is_file() else None
+        )
 
     @staticmethod
     def decrypt_data(value):
@@ -118,7 +123,9 @@ class SaiboApi:
                 method="POST",
             )
             try:
-                with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                with urlopen(
+                    request, timeout=REQUEST_TIMEOUT, context=self.ssl_context
+                ) as response:
                     result = json.loads(response.read(2 * 1024 * 1024).decode("utf-8"))
                 if not isinstance(result, dict):
                     raise ValueError("Unexpected API response")
@@ -193,7 +200,7 @@ class Plugin:
         try:
             return await asyncio.to_thread(self.api.request, path, fields)
         except RuntimeError as error:
-            raise RuntimeError(f"{error}。赛博接口签名规则尚未验证。") from error
+            raise RuntimeError(str(error)) from error
 
     async def refresh_account(self):
         token = self._token()

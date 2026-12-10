@@ -147,15 +147,17 @@ class ApiTests(unittest.TestCase):
             def read(self, _limit):
                 return b'{"code":200}'
 
-        def fake_open(request, timeout):
+        def fake_open(request, timeout, context):
             captured["request"] = request
             captured["timeout"] = timeout
+            captured["context"] = context
             return Response()
 
+        api = module.SaiboApi("device-test-uuid")
         with patch.object(module.time, "time", return_value=1700000000), patch.object(
             module, "urlopen", side_effect=fake_open
         ):
-            result = module.SaiboApi("device-test-uuid").request(
+            result = api.request(
                 "/papi/member/getWxlogin", {"sn": "test-session"}
             )
         body = captured["request"].data.decode()
@@ -163,6 +165,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn("ts=1700000000", body)
         self.assertIn("sign=", body)
         self.assertEqual(captured["timeout"], module.REQUEST_TIMEOUT)
+        self.assertIs(captured["context"], api.ssl_context)
         self.assertEqual(captured["request"].get_header("Clientuuid"), "device-test-uuid")
         self.assertEqual(captured["request"].get_header("Version"), module.CLIENT_VERSION)
         self.assertEqual(captured["request"].get_header("Clienttype"), "0")
