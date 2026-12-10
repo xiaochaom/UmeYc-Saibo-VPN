@@ -1,5 +1,5 @@
 import { callable, definePlugin } from "@decky/api";
-import { ButtonItem, PanelSection } from "@decky/ui";
+import { ButtonItem, PanelSection, TextField } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { FaShieldAlt } from "react-icons/fa";
 
@@ -24,13 +24,10 @@ type Game = {
   server_name: string;
 };
 type GameCatalog = { ok: boolean; message: string; games: Game[] };
-type QrSession = { ok: boolean; message: string; session_id?: string; image?: string };
-type QrStatus = Result & { status: "waiting" | "scanned" | "logged_in" | "expired" | "error" };
 
 const getAccount = callable<[], Account>("get_account");
-const startQrLogin = callable<[], QrSession>("start_qr_login");
-const getQrLoginStatus = callable<[string], QrStatus>("get_qr_login_status");
-const cancelQrLogin = callable<[string], void>("cancel_qr_login");
+const sendLoginCode = callable<[string, string], Result>("send_login_code");
+const loginWithCode = callable<[string, string, string], Result>("login_with_code");
 const logout = callable<[], Result>("logout");
 const refreshAccount = callable<[], Result>("refresh_account");
 const setTimePaused = callable<[boolean], Result>("set_time_paused");
@@ -51,11 +48,10 @@ function formatDuration(seconds?: number) {
 
 function SaiboPanel() {
   const [account, setAccount] = useState<Account>({ logged_in: false });
-  const [sessionId, setSessionId] = useState("");
-  const [qrImage, setQrImage] = useState("");
-  const [qrObjectUrl, setQrObjectUrl] = useState("");
-  const [qrLoaded, setQrLoaded] = useState(false);
-  const [qrLoadFailed, setQrLoadFailed] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [areaCode, setAreaCode] = useState("86");
+  const [code, setCode] = useState("");
+  const [codeCountdown, setCodeCountdown] = useState(0);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [games, setGames] = useState<Game[]>([]);
@@ -66,68 +62,12 @@ function SaiboPanel() {
   }, []);
 
   useEffect(() => {
-    if (!qrImage) {
-      setQrObjectUrl("");
-      setQrLoaded(false);
-      setQrLoadFailed(false);
-      return;
-    }
-    try {
-      const [header, encoded] = qrImage.split(",", 2);
-      const mediaType = header.match(/^data:([^;]+);base64$/)?.[1];
-      if (!mediaType || !encoded) throw new Error("invalid image data");
-      const binary = window.atob(encoded);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      const objectUrl = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
-      setQrObjectUrl(objectUrl);
-      setQrLoaded(false);
-      setQrLoadFailed(false);
-      return () => URL.revokeObjectURL(objectUrl);
-    } catch {
-      setQrObjectUrl("");
-      setQrLoaded(false);
-      setQrLoadFailed(true);
-    }
-  }, [qrImage]);
-
-  useEffect(() => {
-    if (!sessionId || account.logged_in) return;
-    let active = true;
+    if (codeCountdown <= 0) return;
     const timer = window.setInterval(() => {
-      void getQrLoginStatus(sessionId).then((result) => {
-        if (!active) return;
-        setMessage(result.message);
-        if (result.account) setAccount(result.account);
-        if (["logged_in", "expired", "error"].includes(result.status)) {
-          setSessionId("");
-          setQrImage("");
-        }
-      }).catch(() => setMessage("查询扫码状态失败。"));
-    }, 2000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [sessionId, account.logged_in]);
-
-  async function createQr() {
-    setBusy(true);
-    setMessage("");
-    try {
-      if (sessionId) await cancelQrLogin(sessionId);
-      const result = await startQrLogin();
-      setMessage(result.message);
-      setSessionId(result.session_id || "");
-      setQrImage(result.image || "");
-    } catch {
-      setMessage("二维码获取失败，请检查网络后重试。");
-    } finally {
-      setBusy(false);
-    }
-  }
+      setCodeCountdown((remaining) => Math.max(0, remaining - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [codeCountdown]);
 
   async function run(action: () => Promise<Result>) {
     setBusy(true);
@@ -137,12 +77,26 @@ function SaiboPanel() {
       setMessage(result.message);
       if (result.account) setAccount(result.account);
       return result.ok;
-    } catch {
-      setMessage("请求失败，请检查网络后重试。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "请求失败，请检查网络后重试。");
       return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  async function requestCode() {
+    const normalizedPhone = phone.replace(/\s+/g, "");
+    const normalizedAreaCode = areaCode.replace(/^\+/, "").trim();
+    const ok = await run(() => sendLoginCode(normalizedPhone, normalizedAreaCode));
+    if (ok) setCodeCountdown(60);
+  }
+
+  async function submitLogin() {
+    const normalizedPhone = phone.replace(/\s+/g, "");
+    const normalizedAreaCode = areaCode.replace(/^\+/, "").trim();
+    const ok = await run(() => loginWithCode(normalizedPhone, code.trim(), normalizedAreaCode));
+    if (ok) setCode("");
   }
 
   async function loadGames() {
@@ -215,7 +169,7 @@ function SaiboPanel() {
           <div>剩余时长：{formatDuration(account.remaining_seconds)}</div>
           {account.membership_end_time && <div>到期时间：{account.membership_end_time}</div>}
           {account.membership_status === "error" && (
-            <div role="alert">当前扫码凭据未通过会员接口校验，不会执行暂停或恢复。</div>
+            <div role="alert">账号令牌未通过会员接口校验，不会执行暂停或恢复。</div>
           )}
           <ButtonItem
             layout="below"
@@ -239,33 +193,46 @@ function SaiboPanel() {
   }
 
   return (
-    <PanelSection title="赛博账号扫码登录">
-      <div>使用微信扫描二维码完成登录。登录令牌仅保存在这台 Steam Deck 上。</div>
-      {qrObjectUrl && (
-        <div style={{ width: "100%", padding: "12px 0", textAlign: "center" }}>
-          <img
-            src={qrObjectUrl}
-            alt="微信登录二维码"
-            onLoad={() => setQrLoaded(true)}
-            onError={() => setQrLoadFailed(true)}
-            style={{
-              display: "block",
-              width: "min(100%, 280px)",
-              height: "auto",
-              aspectRatio: "1 / 1",
-              objectFit: "contain",
-              margin: "0 auto",
-              background: "white",
-            }}
-          />
-          <div style={{ marginTop: "6px", fontSize: "12px" }}>
-            {qrLoaded ? "二维码已加载，请用微信扫描。" : "正在显示二维码…"}
-          </div>
-        </div>
-      )}
-      {qrLoadFailed && <div role="alert">二维码图片显示失败，请点击刷新二维码。</div>}
-      <ButtonItem layout="below" disabled={busy} onClick={() => void createQr()}>
-        {qrImage ? "刷新二维码" : "获取登录二维码"}
+    <PanelSection title="赛博账号验证码登录">
+      <div>使用官方 Mac 客户端的短信验证码登录协议。登录令牌仅保存在这台 Steam Deck 上。</div>
+      <div style={{ marginTop: "10px" }}>
+        <TextField
+          label="国际区号"
+          description="中国大陆手机号填写 86"
+          value={areaCode}
+          onChange={(event) => setAreaCode(event.target.value.replace(/[^0-9+]/g, "").slice(0, 5))}
+          disabled={busy}
+        />
+      </div>
+      <div style={{ marginTop: "8px" }}>
+        <TextField
+          label="手机号"
+          value={phone}
+          onChange={(event) => setPhone(event.target.value.replace(/[^0-9 ]/g, "").slice(0, 24))}
+          disabled={busy}
+        />
+      </div>
+      <ButtonItem
+        layout="below"
+        disabled={busy || codeCountdown > 0 || phone.replace(/\s+/g, "").length < 5}
+        onClick={() => void requestCode()}
+      >
+        {codeCountdown > 0 ? `${codeCountdown} 秒后可重新获取` : "获取短信验证码"}
+      </ButtonItem>
+      <div style={{ marginTop: "8px" }}>
+        <TextField
+          label="短信验证码"
+          value={code}
+          onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 8))}
+          disabled={busy}
+        />
+      </div>
+      <ButtonItem
+        layout="below"
+        disabled={busy || code.length < 4 || phone.replace(/\s+/g, "").length < 5}
+        onClick={() => void submitLogin()}
+      >
+        登录
       </ButtonItem>
       {message && <div role="status">{message}</div>}
     </PanelSection>

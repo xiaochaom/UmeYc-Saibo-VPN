@@ -7,13 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import ssl
 import struct
 import time
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import decky
@@ -23,19 +22,12 @@ API_SERVERS = (
     "https://api6.new.fnjiasu.com.cn",
     "https://api7.new.fnjiasu.com.cn",
 )
-# These values and endpoint paths were recovered from the supplied Saibo
-# Windows installer and verified against the live QR-login endpoint.
+# These values and endpoint paths were recovered from the supplied official
+# macOS client and verified against successful requests in its URL cache.
 SIGNING_KEY = "Vldd78plZWqAqSpH"
-CLIENT_VERSION = "538"
+CLIENT_VERSION = "213"
 REQUEST_TIMEOUT = 12
-QR_SESSION_SECONDS = 300
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
-WECHAT_QR_HOST = "open.weixin.qq.com"
-WECHAT_LONG_POLL_HOST = "long.open.weixin.qq.com"
-WECHAT_QR_PATH = "/connect/qrcode/"
-WECHAT_LONG_POLL_PATH = "/connect/l/qrconnect"
-SAIBO_WECHAT_CALLBACK_HOST = "www.saibo.com"
-SAIBO_WECHAT_CALLBACK_PATH = "/nwxbind.html"
 
 
 class SaiboApi:
@@ -99,157 +91,28 @@ class SaiboApi:
             raise ValueError("Unexpected decrypted API response")
         return result
 
-    def fetch_wechat_qr(self, page_url):
-        parsed_page = urlparse(page_url)
-        if parsed_page.scheme != "https" or parsed_page.hostname != WECHAT_QR_HOST:
-            raise ValueError("Invalid WeChat login page URL")
-        page_request = Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            with urlopen(
-                page_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context
-            ) as response:
-                page = response.read(1024 * 1024).decode("utf-8", "replace")
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
-            raise RuntimeError("无法读取微信登录页面") from error
-
-        image_source = None
-        for tag in re.findall(r"<img\b[^>]*>", page, re.IGNORECASE):
-            attributes = {
-                name.lower(): value
-                for name, _quote, value in re.findall(
-                    r'''([\w:-]+)\s*=\s*(["'])(.*?)\2''', tag, re.DOTALL
-                )
-            }
-            if "js_qrcode_img" in attributes.get("class", "").split():
-                image_source = attributes.get("src")
-                if image_source:
-                    break
-        if not image_source:
-            raise ValueError("WeChat QR image was not found")
-        image_url = urljoin(page_url, image_source)
-        parsed_image = urlparse(image_url)
-        if (
-            parsed_image.scheme != "https"
-            or parsed_image.hostname != WECHAT_QR_HOST
-            or not parsed_image.path.startswith(WECHAT_QR_PATH)
-        ):
-            raise ValueError("Unexpected WeChat QR image URL")
-
-        image_request = Request(
-            image_url,
-            headers={"User-Agent": "Mozilla/5.0", "Referer": page_url},
-        )
-        try:
-            with urlopen(
-                image_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context
-            ) as response:
-                content_type = response.headers.get_content_type()
-                image = response.read(512 * 1024)
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
-            raise RuntimeError("无法下载微信登录二维码") from error
-        if content_type not in ("image/png", "image/jpeg") or not image:
-            raise ValueError("Unexpected WeChat QR image response")
-        wechat_uuid = parsed_image.path.removeprefix(WECHAT_QR_PATH)
-        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", wechat_uuid):
-            raise ValueError("Invalid WeChat QR session")
-        page_query = parse_qs(parsed_page.query)
-        callback_values = page_query.get("redirect_uri", [])
-        if len(callback_values) != 1:
-            raise ValueError("Missing WeChat callback URL")
-        callback_url = callback_values[0]
-        parsed_callback = urlparse(callback_url)
-        if (
-            parsed_callback.scheme != "https"
-            or parsed_callback.hostname != SAIBO_WECHAT_CALLBACK_HOST
-            or parsed_callback.path != SAIBO_WECHAT_CALLBACK_PATH
-        ):
-            raise ValueError("Unexpected WeChat callback URL")
-        return {
-            "image": f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}",
-            "wechat_uuid": wechat_uuid,
-            "callback_url": callback_url,
-        }
-
-    def poll_wechat_login(self, wechat_uuid, callback_url, state, last=None):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", wechat_uuid):
-            raise ValueError("Invalid WeChat QR session")
-        parsed_callback = urlparse(callback_url)
-        if (
-            parsed_callback.scheme != "https"
-            or parsed_callback.hostname != SAIBO_WECHAT_CALLBACK_HOST
-            or parsed_callback.path != SAIBO_WECHAT_CALLBACK_PATH
-        ):
-            raise ValueError("Unexpected WeChat callback URL")
-        query = {"uuid": wechat_uuid}
-        if last in (404, "404"):
-            query["last"] = "404"
-        poll_url = f"https://{WECHAT_LONG_POLL_HOST}{WECHAT_LONG_POLL_PATH}?{urlencode(query)}"
-        request = Request(
-            poll_url,
-            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://open.weixin.qq.com/"},
-        )
-        try:
-            with urlopen(request, timeout=35, context=self.ssl_context) as response:
-                body = response.read(16 * 1024).decode("utf-8", "replace")
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
-            raise RuntimeError("微信扫码状态查询失败") from error
-        status_match = re.search(r"wx_errcode\s*=\s*(\d+)", body)
-        code_match = re.search(r"wx_code\s*=\s*['\"]([^'\"]*)['\"]", body)
-        if not status_match:
-            raise ValueError("Unexpected WeChat login status")
-        status = int(status_match.group(1))
-        if status != 405:
-            return status
-        code = code_match.group(1) if code_match else ""
-        if not re.fullmatch(r"[A-Za-z0-9_-]{8,512}", code):
-            raise ValueError("Invalid WeChat authorization code")
-        callback_query = parse_qs(parsed_callback.query, keep_blank_values=True)
-        callback_query["code"] = [code]
-        callback_query["state"] = [state]
-        callback_fields = []
-        for key, values in callback_query.items():
-            callback_fields.extend((key, value) for value in values)
-        final_callback = parsed_callback._replace(query=urlencode(callback_fields, doseq=True)).geturl()
-        callback_request = Request(
-            final_callback,
-            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://open.weixin.qq.com/"},
-        )
-        try:
-            with urlopen(callback_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context) as response:
-                response.read(256 * 1024)
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
-            raise RuntimeError("赛博微信登录回调失败") from error
-        return status
-
     def request(self, path, fields):
         last_error = None
         for base in API_SERVERS:
             payload = dict(fields)
-            authenticated = bool(payload.get("token"))
             payload["ts"] = str(int(time.time()))
-            canonical = urlencode(sorted(payload.items()))
+            canonical = urlencode(sorted(payload.items())).lower()
             payload["sign"] = hashlib.md5((canonical + SIGNING_KEY).encode()).hexdigest()
             request = Request(
                 f"{base}{path}",
                 data=urlencode(payload).encode(),
                 headers={
                     "Accept": "application/json",
-                    "Userid": self.user_id if authenticated else "0",
+                    "Userid": "0",
                     "Clientuuid": self.client_uuid,
                     "Version": CLIENT_VERSION,
-                    "Channel": "0",
-                    "Systype": "0" if authenticated else "3",
-                    "Yychannelid": "0",
-                    "Yychannelsign": "0",
-                    "Apihost": base.removeprefix("https://"),
-                    "Lang": "zh-CN",
-                    "Computer": "SteamDeck",
-                    "Outerip": "0.0.0.0",
-                    "Innerip": "0.0.0.0",
-                    "Clientapp": "0",
-                    "Clienttype": "0",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
+                    "Agentid": "mac_official",
+                    "Channel": "mac_official",
+                    "Systype": "1",
+                    "Apihost": "1",
+                    "Lang": "zh-cn",
+                    "Clientapp": "3",
+                    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
                 },
                 method="POST",
             )
@@ -275,13 +138,17 @@ class Plugin:
         except (OSError, ValueError):
             self.state = {}
         client_uuid = self.state.get("client_uuid")
-        if not isinstance(client_uuid, str) or not client_uuid:
-            client_uuid = str(uuid.uuid4())
+        if not isinstance(client_uuid, str) or not re.fullmatch(r"[0-9a-f]{32}", client_uuid):
+            client_uuid = uuid.uuid4().hex
             self.state["client_uuid"] = client_uuid
             self._save()
+        # v0.3 and earlier stored a Windows/WeChat credential that cannot be
+        # used with the macOS API. Expire it once so the code-login form is
+        # shown instead of presenting a permanently broken logged-in state.
+        if self.state.get("token") and self.state.get("credential_source") != "mac_code":
+            self.state = {"client_uuid": client_uuid}
+            self._save()
         self.api = SaiboApi(client_uuid, self.state.get("account", "0"))
-        self.qr_sessions = {}
-        self.qr_tasks = {}
 
     def _save(self):
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +163,7 @@ class Plugin:
             os.umask(old_umask)
 
     async def get_account(self):
-        account = self.state.get("account", "")
+        account = self.state.get("display_account", "")
         token = self.state.get("token", "")
         return {
             "logged_in": bool(token),
@@ -342,47 +209,90 @@ class Plugin:
         except RuntimeError as error:
             raise RuntimeError(str(error)) from error
 
-    async def _exchange_qr_credential(self, member_id, objects):
-        result = await self._api(
-            "/papi/member/wxScanLogin",
-            {"member_id": str(member_id), "objects": str(objects)},
-        )
+    @staticmethod
+    def _validate_login(account, area_code="86"):
+        account = str(account or "").strip()
+        area_code = str(area_code or "").strip().removeprefix("+")
+        if not re.fullmatch(r"\d{5,20}", account):
+            raise ValueError("请输入正确的手机号")
+        if not re.fullmatch(r"\d{1,4}", area_code):
+            raise ValueError("请输入正确的国际区号")
+        return account, area_code
+
+    @staticmethod
+    def _masked_account(account):
+        if len(account) <= 7:
+            return account[:2] + "***" + account[-2:]
+        return account[:3] + "****" + account[-4:]
+
+    async def send_login_code(self, account, area_code="86"):
+        account, area_code = self._validate_login(account, area_code)
+        try:
+            result = await self._api(
+                "/mac/member/sendCode",
+                {"areacode": area_code, "objects": account, "type": "11"},
+            )
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error)}
+        if not self._success(result):
+            return {"ok": False, "message": self._message(result, "验证码发送失败")}
+        return {"ok": True, "message": "验证码已发送，请查看短信。"}
+
+    async def login_with_code(self, account, code, area_code="86"):
+        account, _area_code = self._validate_login(account, area_code)
+        code = str(code or "").strip()
+        if not re.fullmatch(r"\d{4,8}", code):
+            raise ValueError("请输入正确的短信验证码")
+        try:
+            result = await self._api(
+                "/mac/member/login",
+                {
+                    "channel": "mac_official",
+                    "code": code,
+                    "objects": account,
+                    "password": "0",
+                    "type": "11",
+                },
+            )
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error)}
         try:
             data = self._data(result)
-        except ValueError as error:
-            raise RuntimeError("扫码登录凭据解析失败") from error
+        except ValueError:
+            data = {}
+        member_id = data.get("member_id")
         token = data.get("token")
-        exchanged_member_id = data.get("member_id") or member_id
-        if not self._success(result) or not isinstance(token, str) or not token:
-            raise RuntimeError(self._message(result, "扫码登录凭据交换失败"))
-        return str(exchanged_member_id), token
-
-    async def complete_pending_qr_login(self):
-        """Upgrade the short-lived QR result stored by v0.2.7 without another scan."""
-        if self.state.get("credential_source") == "token":
-            return {"ok": True, "message": "登录凭据已经生效。", "account": await self.get_account()}
-        member_id = self.state.get("account")
-        objects = self.state.get("token")
-        if not all(isinstance(value, str) and value for value in (member_id, objects)):
-            return {"ok": False, "message": "没有可迁移的扫码登录状态。", "account": await self.get_account()}
-        try:
-            account, token = await self._exchange_qr_credential(member_id, objects)
-        except RuntimeError as error:
-            return {"ok": False, "message": str(error), "account": await self.get_account()}
-        self.state.update({
-            "account": account,
+        if (
+            not self._success(result)
+            or member_id in (None, "")
+            or not isinstance(token, str)
+            or not token
+        ):
+            return {"ok": False, "message": self._message(result, "验证码登录失败")}
+        self.state = {
+            "client_uuid": self.api.client_uuid,
+            "account": str(member_id),
+            "display_account": self._masked_account(account),
             "token": token,
-            "credential_source": "token",
+            "credential_source": "mac_code",
             "accelerating": False,
-        })
-        self.api.user_id = account
+        }
+        self.api.user_id = str(member_id)
         self._save()
-        return await self.refresh_account()
+        refreshed = await self.refresh_account()
+        if refreshed.get("ok"):
+            refreshed["message"] = "验证码登录成功，账号状态已刷新。"
+        else:
+            refreshed["message"] = "验证码登录成功，但账号状态暂时读取失败。"
+        return refreshed
 
     async def refresh_account(self):
         token = self._token()
         try:
-            result = await self._api("/papi/member/getServerTime", {"token": token})
+            result = await self._api(
+                "/mac/member/getServerTime",
+                {"member_id": str(self.state.get("account") or ""), "token": token},
+            )
         except RuntimeError as error:
             return {"ok": False, "message": str(error), "account": await self.get_account()}
         try:
@@ -440,16 +350,12 @@ class Plugin:
     async def get_game_catalog(self, keywords=""):
         if not isinstance(keywords, str):
             raise ValueError("游戏搜索词无效")
-        keywords = keywords.strip()[:80]
-        anonymous_api = SaiboApi(self.api.client_uuid, "0")
-        if keywords:
-            path = "/papi/game/newSearchGameList"
-            fields = {"keywords": keywords}
-        else:
-            path = "/papi/game/getNewGameList"
-            fields = {"game_tag": "0", "page_index": "1", "page_size": "100"}
+        keywords = keywords.strip()[:80].lower()
+        token = self._token()
+        path = "/mac/games/getNewUserGames"
+        fields = {"page_index": "1", "page_size": "1000", "token": token}
         try:
-            result = await asyncio.to_thread(anonymous_api.request, path, fields)
+            result = await self._api(path, fields)
         except RuntimeError as error:
             return {"ok": False, "message": str(error), "games": []}
         if not self._success(result):
@@ -473,6 +379,8 @@ class Plugin:
             name = item.get("name") or item.get("game_name") or item.get("en_name")
             server_name = item.get("server_name") or item.get("alias_name") or ""
             if game_id in (None, "") or not isinstance(name, str) or not name.strip():
+                continue
+            if keywords and keywords not in name.lower():
                 continue
             key = (str(game_id), str(zone_id or ""), str(server_id or ""))
             if key in seen:
@@ -579,149 +487,6 @@ class Plugin:
             "account": await self.get_account(),
         }
 
-    async def start_qr_login(self):
-        await self._clear_qr_sessions()
-        session_id = secrets.token_urlsafe(24)
-        serial = secrets.token_hex(16)
-        try:
-            result = await self._api("/papi/member/getWxlogin", {"sn": serial})
-        except RuntimeError as error:
-            return {"ok": False, "message": str(error)}
-        try:
-            data = self._data(result)
-        except ValueError:
-            return {"ok": False, "message": "二维码响应解密失败，请更新插件后重试。"}
-        url = data.get("qrcode_url")
-        if not self._success(result) or not isinstance(url, str) or not url.startswith(("https://", "http://")):
-            return {"ok": False, "message": self._message(result, "二维码获取失败")}
-        try:
-            qr = await asyncio.to_thread(self.api.fetch_wechat_qr, url)
-        except (RuntimeError, ValueError):
-            return {"ok": False, "message": "微信登录二维码解析失败，请刷新后重试。"}
-        self.qr_sessions[session_id] = {
-            "serial": serial,
-            "wechat_uuid": qr["wechat_uuid"],
-            "callback_url": qr["callback_url"],
-            "expires": time.monotonic() + QR_SESSION_SECONDS,
-        }
-        return {
-            "ok": True, "message": "请使用微信扫描二维码。",
-            "session_id": session_id, "image": qr["image"],
-        }
-
-    async def _drive_wechat_login(self, session_id):
-        last = None
-        try:
-            while True:
-                session = self.qr_sessions.get(session_id)
-                if not session or time.monotonic() >= session["expires"]:
-                    return
-                wechat_uuid = session.get("wechat_uuid")
-                callback_url = session.get("callback_url")
-                serial = session.get("serial")
-                if not all(isinstance(value, str) and value for value in (
-                    wechat_uuid, callback_url, serial
-                )):
-                    return
-                status = await asyncio.to_thread(
-                    self.api.poll_wechat_login,
-                    wechat_uuid,
-                    callback_url,
-                    serial,
-                    last,
-                )
-                if status == 405:
-                    return
-                if status == 404:
-                    last = 404
-                elif status not in (408, 403):
-                    return
-        except (RuntimeError, ValueError, asyncio.CancelledError):
-            return
-        finally:
-            self.qr_tasks.pop(session_id, None)
-
-    async def get_qr_login_status(self, session_id):
-        session = self.qr_sessions.get(session_id)
-        if not session or time.monotonic() >= session["expires"]:
-            self.qr_sessions.pop(session_id, None)
-            return {"ok": False, "status": "expired", "message": "二维码已过期，请刷新。"}
-        task = self.qr_tasks.get(session_id)
-        if task is None or task.done():
-            self.qr_tasks[session_id] = asyncio.create_task(self._drive_wechat_login(session_id))
-        try:
-            result = await self._api("/papi/member/queryWxlogin", {"sn": session["serial"]})
-        except RuntimeError as error:
-            return {"ok": False, "status": "error", "message": str(error)}
-        try:
-            data = self._data(result)
-        except ValueError:
-            return {"ok": False, "status": "error", "message": "扫码状态响应解密失败。"}
-        if not self._success(result):
-            return {
-                "ok": False,
-                "status": "error",
-                "message": self._message(result, "扫码状态查询失败"),
-            }
-
-        login_status = data.get("login_status")
-        if login_status in (2, "2"):
-            member_id = data.get("member_id")
-            objects = data.get("objects")
-            if member_id in (None, "") or not isinstance(objects, str) or not objects:
-                return {
-                    "ok": False,
-                    "status": "error",
-                    "message": "扫码登录成功，但服务器未返回完整账号凭据。请刷新二维码重试。",
-                }
-            try:
-                account, token = await self._exchange_qr_credential(member_id, objects)
-            except RuntimeError as error:
-                return {"ok": False, "status": "error", "message": str(error)}
-            self.state = {
-                "client_uuid": self.api.client_uuid,
-                "account": account,
-                "token": token,
-                "credential_source": "token",
-                "accelerating": False,
-            }
-            self.api.user_id = account
-            self._save()
-            self.qr_sessions.pop(session_id, None)
-            refreshed = await self.refresh_account()
-            return {
-                "ok": True, "status": "logged_in", "message": "扫码登录成功。",
-                "account": refreshed.get("account", await self.get_account()),
-            }
-        if login_status in (1, "1"):
-            return {"ok": True, "status": "scanned", "message": "已扫码，请在手机上确认登录。"}
-        if login_status in (3, "3"):
-            return {
-                "ok": True,
-                "status": "scanned",
-                "message": "微信授权已完成，正在等待赛博账号确认。",
-            }
-        return {"ok": True, "status": "waiting", "message": "等待扫码登录。"}
-
-    async def cancel_qr_login(self, session_id):
-        self.qr_sessions.pop(session_id, None)
-        task = self.qr_tasks.pop(session_id, None)
-        if task:
-            task.cancel()
-
-    async def _clear_qr_sessions(self):
-        now = time.monotonic()
-        expired = [
-            key for key, value in self.qr_sessions.items() if value["expires"] <= now
-        ]
-        for key in expired:
-            task = self.qr_tasks.pop(key, None)
-            if task:
-                task.cancel()
-        self.qr_sessions = {
-            key: value for key, value in self.qr_sessions.items() if value["expires"] > now
-        }
-
     async def logout(self):
         if self.state.get("accelerating") is True:
             return {"ok": False, "message": "请先停止加速再退出登录。", "account": await self.get_account()}
@@ -731,7 +496,4 @@ class Plugin:
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
     async def _unload(self):
-        for task in self.qr_tasks.values():
-            task.cancel()
-        self.qr_tasks.clear()
-        self.qr_sessions.clear()
+        pass
