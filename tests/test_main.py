@@ -154,7 +154,12 @@ class PluginTests(unittest.TestCase):
 
     def test_pause_time_uses_product_trigger(self):
         seen = {}
-        self.plugin.state = {"account": "13800138000", "token": "session-token"}
+        self.plugin.state = {
+            "account": "13800138000",
+            "token": "session-token",
+            "membership_status": "available",
+            "time_paused": False,
+        }
 
         def request(path, fields):
             seen.update({"path": path, "fields": fields})
@@ -168,6 +173,59 @@ class PluginTests(unittest.TestCase):
             "fields": {"action": "stop", "token": "session-token"},
         })
         self.assertTrue(result["account"]["time_paused"])
+
+    def test_pause_time_is_blocked_when_membership_status_is_unknown(self):
+        self.plugin.state = {"account": "42", "token": "session-token"}
+        self.plugin.api.request = lambda *_args: self.fail("API request must not be sent")
+        result = asyncio.run(self.plugin.set_time_paused(True))
+        self.assertFalse(result["ok"])
+        self.assertIn("尚未可靠读取", result["message"])
+
+    def test_php_warning_is_not_treated_as_account_refresh_success(self):
+        self.plugin.state = {
+            "account": "42",
+            "token": "session-token",
+            "time_paused": False,
+        }
+        self.plugin.api.request = lambda *_args: {
+            "code": 0,
+            "message": "count(): Argument #1 must be Countable|array, null given",
+            "data": "",
+        }
+        result = asyncio.run(self.plugin.refresh_account())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["account"]["membership_status"], "error")
+        self.assertIsNone(result["account"]["time_paused"])
+
+    def test_refresh_account_reads_remaining_time(self):
+        self.plugin.state = {"account": "42", "token": "session-token"}
+        self.plugin.api.request = lambda *_args: {
+            "code": 100100,
+            "data": {
+                "vip_is_stopped": 1,
+                "vip_lefttime_stamp": "90061",
+                "vip_end_time": "2027-01-01 00:00:00",
+            },
+        }
+        result = asyncio.run(self.plugin.refresh_account())
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["account"]["time_paused"])
+        self.assertEqual(result["account"]["remaining_seconds"], 90061)
+        self.assertEqual(result["account"]["membership_status"], "available")
+
+    def test_select_game_saves_game_and_zone_but_not_a_fake_node(self):
+        self.plugin.state = {"account": "42", "token": "session-token"}
+        result = asyncio.run(self.plugin.select_game({
+            "game_id": "10",
+            "game_zone_id": "20",
+            "server_id": "30",
+            "name": "测试游戏",
+            "server_name": "测试区服",
+        }))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["account"]["selected_game"]["name"], "测试游戏")
+        self.assertEqual(result["account"]["selected_zone"]["name"], "测试区服")
+        self.assertIsNone(result["account"]["selected_node"])
 
     def test_acceleration_does_not_report_success_without_tunnel(self):
         self.plugin.state = {"account": "13800138000", "token": "session-token"}

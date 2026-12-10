@@ -302,12 +302,20 @@ class Plugin:
             "logged_in": bool(token),
             "account": account if token else "",
             "time_paused": self.state.get("time_paused") if token else None,
+            "membership_status": self.state.get("membership_status", "unknown") if token else "unknown",
+            "remaining_seconds": self.state.get("remaining_seconds") if token else None,
+            "membership_end_time": self.state.get("membership_end_time") if token else None,
             "accelerating": self.state.get("accelerating") is True if token else False,
+            "selected_game": self.state.get("selected_game") if token else None,
+            "selected_zone": self.state.get("selected_zone") if token else None,
+            "selected_node": self.state.get("selected_node") if token else None,
         }
 
     @staticmethod
     def _success(result):
-        return result.get("code") in (0, 200, 100100, "0", "200", "100100")
+        # Saibo sometimes returns code 0 together with a PHP warning and empty
+        # data. That is a server-side failure, not a successful business reply.
+        return result.get("code") in (200, 100100, "200", "100100")
 
     @staticmethod
     def _data(result):
@@ -381,7 +389,12 @@ class Plugin:
             data = self._data(result)
         except ValueError:
             data = {}
-        if not self._success(result):
+        if not self._success(result) or not data:
+            self.state["membership_status"] = "error"
+            self.state.pop("time_paused", None)
+            self.state.pop("remaining_seconds", None)
+            self.state.pop("membership_end_time", None)
+            self._save()
             return {
                 "ok": False,
                 "message": self._message(result, "账号状态读取失败"),
@@ -392,13 +405,132 @@ class Plugin:
             self.state["time_paused"] = True
         elif stopped in (False, 0, "0", "false"):
             self.state["time_paused"] = False
+        remaining = data.get("vip_lefttime_stamp")
+        if remaining in (None, ""):
+            remaining = data.get("lefttime_stamp")
+        try:
+            remaining = int(remaining)
+        except (TypeError, ValueError):
+            remaining = None
+        if remaining is not None and remaining >= 0:
+            self.state["remaining_seconds"] = remaining
+        else:
+            self.state.pop("remaining_seconds", None)
+        end_time = data.get("vip_end_time") or data.get("end_time")
+        if end_time not in (None, ""):
+            self.state["membership_end_time"] = str(end_time)[:64]
+        else:
+            self.state.pop("membership_end_time", None)
+        self.state["membership_status"] = "available"
         self._save()
         return {"ok": True, "message": "账号状态已刷新。", "account": await self.get_account()}
+
+    @staticmethod
+    def _list_data(data):
+        if isinstance(data, list):
+            return data
+        if not isinstance(data, dict):
+            return []
+        for key in ("list", "games", "data", "rows", "items"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+        return []
+
+    async def get_game_catalog(self, keywords=""):
+        if not isinstance(keywords, str):
+            raise ValueError("游戏搜索词无效")
+        keywords = keywords.strip()[:80]
+        anonymous_api = SaiboApi(self.api.client_uuid, "0")
+        if keywords:
+            path = "/papi/game/newSearchGameList"
+            fields = {"keywords": keywords}
+        else:
+            path = "/papi/game/getNewGameList"
+            fields = {"game_tag": "0", "page_index": "1", "page_size": "100"}
+        try:
+            result = await asyncio.to_thread(anonymous_api.request, path, fields)
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "games": []}
+        if not self._success(result):
+            return {
+                "ok": False,
+                "message": self._message(result, "游戏目录读取失败"),
+                "games": [],
+            }
+        try:
+            data = self._data(result)
+        except ValueError:
+            data = {}
+        games = []
+        seen = set()
+        for item in self._list_data(data):
+            if not isinstance(item, dict):
+                continue
+            game_id = item.get("game_id")
+            zone_id = item.get("game_zone_id")
+            server_id = item.get("server_id")
+            name = item.get("name") or item.get("game_name") or item.get("en_name")
+            server_name = item.get("server_name") or item.get("alias_name") or ""
+            if game_id in (None, "") or not isinstance(name, str) or not name.strip():
+                continue
+            key = (str(game_id), str(zone_id or ""), str(server_id or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            games.append({
+                "game_id": key[0],
+                "game_zone_id": key[1],
+                "server_id": key[2],
+                "name": name.strip()[:120],
+                "server_name": str(server_name).strip()[:120],
+            })
+        return {
+            "ok": True,
+            "message": "游戏目录已刷新。" if games else "官方接口当前没有返回可选游戏。",
+            "games": games,
+        }
+
+    async def select_game(self, game):
+        if not isinstance(game, dict):
+            raise ValueError("游戏选择无效")
+        game_id = str(game.get("game_id") or "")[:32]
+        name = str(game.get("name") or "").strip()[:120]
+        if not game_id or not name:
+            raise ValueError("游戏选择不完整")
+        self.state["selected_game"] = {"game_id": game_id, "name": name}
+        zone_id = str(game.get("game_zone_id") or "")[:32]
+        server_id = str(game.get("server_id") or "")[:32]
+        server_name = str(game.get("server_name") or "").strip()[:120]
+        if zone_id:
+            self.state["selected_zone"] = {
+                "game_zone_id": zone_id,
+                "server_id": server_id,
+                "name": server_name or "默认区服",
+            }
+        else:
+            self.state.pop("selected_zone", None)
+        self.state.pop("selected_node", None)
+        self._save()
+        return {"ok": True, "message": f"已选择 {name}。", "account": await self.get_account()}
+
+    async def clear_game_selection(self):
+        self.state.pop("selected_game", None)
+        self.state.pop("selected_zone", None)
+        self.state.pop("selected_node", None)
+        self._save()
+        return {"ok": True, "message": "已清除游戏和节点选择。", "account": await self.get_account()}
 
     async def set_time_paused(self, paused):
         if type(paused) is not bool:
             raise ValueError("暂停状态无效")
         token = self._token()
+        if self.state.get("membership_status") != "available" or type(self.state.get("time_paused")) is not bool:
+            return {
+                "ok": False,
+                "message": "会员状态尚未可靠读取，未执行暂停或恢复操作。请先刷新账号状态。",
+                "account": await self.get_account(),
+            }
         try:
             result = await self._api(
                 "/papi/product/trigger", {"action": "stop" if paused else "open", "token": token}
@@ -429,10 +561,21 @@ class Plugin:
             self.state["accelerating"] = False
             self._save()
             return {"ok": True, "message": "加速已停止。", "account": await self.get_account()}
+        selected_game = self.state.get("selected_game")
+        selected_zone = self.state.get("selected_zone")
+        selected_node = self.state.get("selected_node")
+        if not selected_game:
+            message = "请先选择要加速的游戏。"
+        elif not selected_zone:
+            message = "请先选择游戏区服。"
+        elif not selected_node:
+            message = "请先选择加速节点。官方接口尚未返回 SteamOS 可用线路。"
+        else:
+            message = "尚未取得可用于 SteamOS 的完整隧道配置，未启动加速。"
         # Do not claim success until a Linux tunnel has actually been created.
         return {
             "ok": False,
-            "message": "尚未取得可用于 SteamOS 的线路配置，未启动加速隧道。请先刷新账号状态并完成线路验证。",
+            "message": message,
             "account": await self.get_account(),
         }
 
