@@ -42,6 +42,11 @@ class PluginTests(unittest.TestCase):
                         "objects": "session-token",
                     },
                 }
+            if path.endswith("wxScanLogin"):
+                return {
+                    "code": 100100,
+                    "data": {"member_id": "42", "token": "real-api-token"},
+                }
             return {"code": 200, "data": {"vip_is_stopped": 0}}
 
         self.plugin.api.request = request
@@ -58,11 +63,37 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result["status"], "logged_in")
         stored = json.loads(self.plugin.settings_path.read_text())
         self.assertEqual(stored["account"], "42")
-        self.assertEqual(stored["token"], "session-token")
+        self.assertEqual(stored["token"], "real-api-token")
+        self.assertEqual(stored["credential_source"], "token")
         self.assertFalse(stored["accelerating"])
         self.assertFalse(stored["time_paused"])
         self.assertEqual(stored["client_uuid"], self.plugin.api.client_uuid)
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
+
+    def test_migrates_v027_qr_result_without_rescanning(self):
+        self.plugin.state = {
+            "client_uuid": self.plugin.api.client_uuid,
+            "account": "42",
+            "token": "short-objects",
+            "accelerating": False,
+        }
+
+        def request(path, fields):
+            if path.endswith("wxScanLogin"):
+                self.assertEqual(fields, {"member_id": "42", "objects": "short-objects"})
+                return {
+                    "code": 100100,
+                    "data": {"member_id": "42", "token": "real-api-token"},
+                }
+            return {"code": 100100, "data": {"vip_is_stopped": 0}}
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.complete_pending_qr_login())
+        self.assertTrue(result["ok"])
+        stored = json.loads(self.plugin.settings_path.read_text())
+        self.assertEqual(stored["token"], "real-api-token")
+        self.assertEqual(stored["credential_source"], "token")
+        self.assertFalse(stored["time_paused"])
 
     def test_qr_login_status_zero_waits(self):
         self.plugin.qr_sessions["waiting"] = {"serial": "abc", "expires": float("inf")}

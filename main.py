@@ -332,6 +332,42 @@ class Plugin:
         except RuntimeError as error:
             raise RuntimeError(str(error)) from error
 
+    async def _exchange_qr_credential(self, member_id, objects):
+        result = await self._api(
+            "/papi/member/wxScanLogin",
+            {"member_id": str(member_id), "objects": str(objects)},
+        )
+        try:
+            data = self._data(result)
+        except ValueError as error:
+            raise RuntimeError("扫码登录凭据解析失败") from error
+        token = data.get("token")
+        exchanged_member_id = data.get("member_id") or member_id
+        if not self._success(result) or not isinstance(token, str) or not token:
+            raise RuntimeError(self._message(result, "扫码登录凭据交换失败"))
+        return str(exchanged_member_id), token
+
+    async def complete_pending_qr_login(self):
+        """Upgrade the short-lived QR result stored by v0.2.7 without another scan."""
+        if self.state.get("credential_source") == "token":
+            return {"ok": True, "message": "登录凭据已经生效。", "account": await self.get_account()}
+        member_id = self.state.get("account")
+        objects = self.state.get("token")
+        if not all(isinstance(value, str) and value for value in (member_id, objects)):
+            return {"ok": False, "message": "没有可迁移的扫码登录状态。", "account": await self.get_account()}
+        try:
+            account, token = await self._exchange_qr_credential(member_id, objects)
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "account": await self.get_account()}
+        self.state.update({
+            "account": account,
+            "token": token,
+            "credential_source": "token",
+            "accelerating": False,
+        })
+        self._save()
+        return await self.refresh_account()
+
     async def refresh_account(self):
         token = self._token()
         try:
@@ -485,17 +521,22 @@ class Plugin:
         login_status = data.get("login_status")
         if login_status in (2, "2"):
             member_id = data.get("member_id")
-            credential = data.get("objects")
-            if member_id in (None, "") or not isinstance(credential, str) or not credential:
+            objects = data.get("objects")
+            if member_id in (None, "") or not isinstance(objects, str) or not objects:
                 return {
                     "ok": False,
                     "status": "error",
                     "message": "扫码登录成功，但服务器未返回完整账号凭据。请刷新二维码重试。",
                 }
+            try:
+                account, token = await self._exchange_qr_credential(member_id, objects)
+            except RuntimeError as error:
+                return {"ok": False, "status": "error", "message": str(error)}
             self.state = {
                 "client_uuid": self.api.client_uuid,
-                "account": str(member_id),
-                "token": credential,
+                "account": account,
+                "token": token,
+                "credential_source": "token",
                 "accelerating": False,
             }
             self._save()
