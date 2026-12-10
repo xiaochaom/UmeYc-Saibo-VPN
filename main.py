@@ -13,7 +13,7 @@ import struct
 import time
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 import decky
@@ -31,7 +31,11 @@ REQUEST_TIMEOUT = 12
 QR_SESSION_SECONDS = 300
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
 WECHAT_QR_HOST = "open.weixin.qq.com"
+WECHAT_LONG_POLL_HOST = "long.open.weixin.qq.com"
 WECHAT_QR_PATH = "/connect/qrcode/"
+WECHAT_LONG_POLL_PATH = "/connect/l/qrconnect"
+SAIBO_WECHAT_CALLBACK_HOST = "www.saibo.com"
+SAIBO_WECHAT_CALLBACK_PATH = "/nwxbind.html"
 
 
 class SaiboApi:
@@ -94,7 +98,7 @@ class SaiboApi:
             raise ValueError("Unexpected decrypted API response")
         return result
 
-    def fetch_wechat_qr_image(self, page_url):
+    def fetch_wechat_qr(self, page_url):
         parsed_page = urlparse(page_url)
         if parsed_page.scheme != "https" or parsed_page.hostname != WECHAT_QR_HOST:
             raise ValueError("Invalid WeChat login page URL")
@@ -144,7 +148,77 @@ class SaiboApi:
             raise RuntimeError("无法下载微信登录二维码") from error
         if content_type not in ("image/png", "image/jpeg") or not image:
             raise ValueError("Unexpected WeChat QR image response")
-        return f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}"
+        wechat_uuid = parsed_image.path.removeprefix(WECHAT_QR_PATH)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", wechat_uuid):
+            raise ValueError("Invalid WeChat QR session")
+        page_query = parse_qs(parsed_page.query)
+        callback_values = page_query.get("redirect_uri", [])
+        if len(callback_values) != 1:
+            raise ValueError("Missing WeChat callback URL")
+        callback_url = callback_values[0]
+        parsed_callback = urlparse(callback_url)
+        if (
+            parsed_callback.scheme != "https"
+            or parsed_callback.hostname != SAIBO_WECHAT_CALLBACK_HOST
+            or parsed_callback.path != SAIBO_WECHAT_CALLBACK_PATH
+        ):
+            raise ValueError("Unexpected WeChat callback URL")
+        return {
+            "image": f"data:{content_type};base64,{base64.b64encode(image).decode('ascii')}",
+            "wechat_uuid": wechat_uuid,
+            "callback_url": callback_url,
+        }
+
+    def poll_wechat_login(self, wechat_uuid, callback_url, state, last=None):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", wechat_uuid):
+            raise ValueError("Invalid WeChat QR session")
+        parsed_callback = urlparse(callback_url)
+        if (
+            parsed_callback.scheme != "https"
+            or parsed_callback.hostname != SAIBO_WECHAT_CALLBACK_HOST
+            or parsed_callback.path != SAIBO_WECHAT_CALLBACK_PATH
+        ):
+            raise ValueError("Unexpected WeChat callback URL")
+        query = {"uuid": wechat_uuid}
+        if last in (404, "404"):
+            query["last"] = "404"
+        poll_url = f"https://{WECHAT_LONG_POLL_HOST}{WECHAT_LONG_POLL_PATH}?{urlencode(query)}"
+        request = Request(
+            poll_url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://open.weixin.qq.com/"},
+        )
+        try:
+            with urlopen(request, timeout=35, context=self.ssl_context) as response:
+                body = response.read(16 * 1024).decode("utf-8", "replace")
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise RuntimeError("微信扫码状态查询失败") from error
+        status_match = re.search(r"wx_errcode\s*=\s*(\d+)", body)
+        code_match = re.search(r"wx_code\s*=\s*['\"]([^'\"]*)['\"]", body)
+        if not status_match:
+            raise ValueError("Unexpected WeChat login status")
+        status = int(status_match.group(1))
+        if status != 405:
+            return status
+        code = code_match.group(1) if code_match else ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,512}", code):
+            raise ValueError("Invalid WeChat authorization code")
+        callback_query = parse_qs(parsed_callback.query, keep_blank_values=True)
+        callback_query["code"] = [code]
+        callback_query["state"] = [state]
+        callback_fields = []
+        for key, values in callback_query.items():
+            callback_fields.extend((key, value) for value in values)
+        final_callback = parsed_callback._replace(query=urlencode(callback_fields, doseq=True)).geturl()
+        callback_request = Request(
+            final_callback,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://open.weixin.qq.com/"},
+        )
+        try:
+            with urlopen(callback_request, timeout=REQUEST_TIMEOUT, context=self.ssl_context) as response:
+                response.read(256 * 1024)
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise RuntimeError("赛博微信登录回调失败") from error
+        return status
 
     def request(self, path, fields):
         last_error = None
@@ -205,6 +279,7 @@ class Plugin:
             self._save()
         self.api = SaiboApi(client_uuid)
         self.qr_sessions = {}
+        self.qr_tasks = {}
 
     def _save(self):
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -338,23 +413,60 @@ class Plugin:
         if not self._success(result) or not isinstance(url, str) or not url.startswith(("https://", "http://")):
             return {"ok": False, "message": self._message(result, "二维码获取失败")}
         try:
-            image = await asyncio.to_thread(self.api.fetch_wechat_qr_image, url)
+            qr = await asyncio.to_thread(self.api.fetch_wechat_qr, url)
         except (RuntimeError, ValueError):
             return {"ok": False, "message": "微信登录二维码解析失败，请刷新后重试。"}
         self.qr_sessions[session_id] = {
             "serial": serial,
+            "wechat_uuid": qr["wechat_uuid"],
+            "callback_url": qr["callback_url"],
             "expires": time.monotonic() + QR_SESSION_SECONDS,
         }
         return {
             "ok": True, "message": "请使用微信扫描二维码。",
-            "session_id": session_id, "image": image,
+            "session_id": session_id, "image": qr["image"],
         }
+
+    async def _drive_wechat_login(self, session_id):
+        last = None
+        try:
+            while True:
+                session = self.qr_sessions.get(session_id)
+                if not session or time.monotonic() >= session["expires"]:
+                    return
+                wechat_uuid = session.get("wechat_uuid")
+                callback_url = session.get("callback_url")
+                serial = session.get("serial")
+                if not all(isinstance(value, str) and value for value in (
+                    wechat_uuid, callback_url, serial
+                )):
+                    return
+                status = await asyncio.to_thread(
+                    self.api.poll_wechat_login,
+                    wechat_uuid,
+                    callback_url,
+                    serial,
+                    last,
+                )
+                if status == 405:
+                    return
+                if status == 404:
+                    last = 404
+                elif status not in (408, 403):
+                    return
+        except (RuntimeError, ValueError, asyncio.CancelledError):
+            return
+        finally:
+            self.qr_tasks.pop(session_id, None)
 
     async def get_qr_login_status(self, session_id):
         session = self.qr_sessions.get(session_id)
         if not session or time.monotonic() >= session["expires"]:
             self.qr_sessions.pop(session_id, None)
             return {"ok": False, "status": "expired", "message": "二维码已过期，请刷新。"}
+        task = self.qr_tasks.get(session_id)
+        if task is None or task.done():
+            self.qr_tasks[session_id] = asyncio.create_task(self._drive_wechat_login(session_id))
         try:
             result = await self._api("/papi/member/queryWxlogin", {"sn": session["serial"]})
         except RuntimeError as error:
@@ -405,9 +517,19 @@ class Plugin:
 
     async def cancel_qr_login(self, session_id):
         self.qr_sessions.pop(session_id, None)
+        task = self.qr_tasks.pop(session_id, None)
+        if task:
+            task.cancel()
 
     async def _clear_qr_sessions(self):
         now = time.monotonic()
+        expired = [
+            key for key, value in self.qr_sessions.items() if value["expires"] <= now
+        ]
+        for key in expired:
+            task = self.qr_tasks.pop(key, None)
+            if task:
+                task.cancel()
         self.qr_sessions = {
             key: value for key, value in self.qr_sessions.items() if value["expires"] > now
         }
@@ -420,4 +542,7 @@ class Plugin:
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
     async def _unload(self):
+        for task in self.qr_tasks.values():
+            task.cancel()
+        self.qr_tasks.clear()
         self.qr_sessions.clear()

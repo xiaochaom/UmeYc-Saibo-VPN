@@ -45,7 +45,11 @@ class PluginTests(unittest.TestCase):
             return {"code": 200, "data": {"vip_is_stopped": 0}}
 
         self.plugin.api.request = request
-        self.plugin.api.fetch_wechat_qr_image = lambda _url: "data:image/png;base64,cXJjb2Rl"
+        self.plugin.api.fetch_wechat_qr = lambda _url: {
+            "image": "data:image/png;base64,cXJjb2Rl",
+            "wechat_uuid": "wechat-test-uuid",
+            "callback_url": "https://www.saibo.com/nwxbind.html",
+        }
         started = asyncio.run(self.plugin.start_qr_login())
         self.assertTrue(started["ok"])
         self.assertEqual(started["image"], "data:image/png;base64,cXJjb2Rl")
@@ -224,11 +228,13 @@ class ApiTests(unittest.TestCase):
 
         api = module.SaiboApi("device-test-uuid")
         with patch.object(module, "urlopen", side_effect=fake_open):
-            image = api.fetch_wechat_qr_image(
-                "https://open.weixin.qq.com/connect/qrconnect?appid=test"
+            qr = api.fetch_wechat_qr(
+                "https://open.weixin.qq.com/connect/qrconnect?appid=test&redirect_uri=https%3A%2F%2Fwww.saibo.com%2Fnwxbind.html"
             )
 
-        self.assertEqual(image, "data:image/png;base64,cG5nLWltYWdlLWJ5dGVz")
+        self.assertEqual(qr["image"], "data:image/png;base64,cG5nLWltYWdlLWJ5dGVz")
+        self.assertEqual(qr["wechat_uuid"], "test-wechat-uuid")
+        self.assertEqual(qr["callback_url"], "https://www.saibo.com/nwxbind.html")
         self.assertEqual(captured[1].full_url, "https://open.weixin.qq.com/connect/qrcode/test-wechat-uuid")
         self.assertEqual(captured[1].get_header("Referer"), captured[0].full_url)
 
@@ -248,12 +254,70 @@ class ApiTests(unittest.TestCase):
         api = module.SaiboApi("device-test-uuid")
         with patch.object(module, "urlopen", return_value=Response()):
             with self.assertRaisesRegex(ValueError, "Unexpected WeChat QR image URL"):
-                api.fetch_wechat_qr_image("https://open.weixin.qq.com/connect/qrconnect")
+                api.fetch_wechat_qr("https://open.weixin.qq.com/connect/qrconnect")
 
     def test_rejects_unexpected_wechat_login_page_host(self):
         api = module.SaiboApi("device-test-uuid")
         with self.assertRaisesRegex(ValueError, "Invalid WeChat login page URL"):
-            api.fetch_wechat_qr_image("https://example.test/connect/qrconnect")
+            api.fetch_wechat_qr("https://example.test/connect/qrconnect")
+
+    def test_wechat_poll_completes_saibo_callback(self):
+        captured = []
+
+        class Response:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return self.body
+
+        def fake_open(request, timeout, context):
+            captured.append(request.full_url)
+            if len(captured) == 1:
+                return Response(b"window.wx_errcode=405;window.wx_code='temporary-code-123';")
+            return Response(b"ok")
+
+        api = module.SaiboApi("device-test-uuid")
+        with patch.object(module, "urlopen", side_effect=fake_open):
+            status = api.poll_wechat_login(
+                "wechat-test-uuid",
+                "https://www.saibo.com/nwxbind.html",
+                "state-test-123",
+            )
+
+        self.assertEqual(status, 405)
+        self.assertTrue(captured[0].startswith("https://long.open.weixin.qq.com/connect/l/qrconnect?"))
+        self.assertIn("uuid=wechat-test-uuid", captured[0])
+        self.assertTrue(captured[1].startswith("https://www.saibo.com/nwxbind.html?"))
+        self.assertIn("code=temporary-code-123", captured[1])
+        self.assertIn("state=state-test-123", captured[1])
+
+    def test_wechat_poll_reports_scanned_without_callback(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b"window.wx_errcode=404;window.wx_code='';"
+
+        api = module.SaiboApi("device-test-uuid")
+        with patch.object(module, "urlopen", return_value=Response()) as mocked:
+            status = api.poll_wechat_login(
+                "wechat-test-uuid",
+                "https://www.saibo.com/nwxbind.html",
+                "state-test-123",
+            )
+        self.assertEqual(status, 404)
+        self.assertEqual(mocked.call_count, 1)
 
     def test_request_adds_timestamp_and_signature(self):
         captured = {}
