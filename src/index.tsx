@@ -1,7 +1,8 @@
 import { callable, definePlugin } from "@decky/api";
-import { ButtonItem, PanelSection, TextField } from "@decky/ui";
+import { ButtonItem, PanelSection } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { FaShieldAlt } from "react-icons/fa";
+import { QrCode } from "./qr-code";
 
 type Account = {
   logged_in: boolean;
@@ -10,10 +11,13 @@ type Account = {
   accelerating?: boolean;
 };
 type Result = { ok: boolean; message: string; account?: Account };
+type QrSession = { ok: boolean; message: string; session_id?: string; url?: string };
+type QrStatus = Result & { status: "waiting" | "scanned" | "logged_in" | "expired" | "error" };
 
 const getAccount = callable<[], Account>("get_account");
-const requestCode = callable<[string, string], Result>("request_login_code");
-const login = callable<[string, string, string, string], Result>("login");
+const startQrLogin = callable<[], QrSession>("start_qr_login");
+const getQrLoginStatus = callable<[string], QrStatus>("get_qr_login_status");
+const cancelQrLogin = callable<[string], void>("cancel_qr_login");
 const logout = callable<[], Result>("logout");
 const refreshAccount = callable<[], Result>("refresh_account");
 const setTimePaused = callable<[boolean], Result>("set_time_paused");
@@ -21,16 +25,50 @@ const setAcceleration = callable<[boolean], Result>("set_acceleration");
 
 function SaiboPanel() {
   const [account, setAccount] = useState<Account>({ logged_in: false });
-  const [phone, setPhone] = useState("");
-  const [areaCode, setAreaCode] = useState("86");
-  const [password, setPassword] = useState("");
-  const [smsCode, setSmsCode] = useState("");
+  const [sessionId, setSessionId] = useState("");
+  const [qrUrl, setQrUrl] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     void getAccount().then(setAccount).catch(() => setMessage("读取账号状态失败。"));
   }, []);
+
+  useEffect(() => {
+    if (!sessionId || account.logged_in) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void getQrLoginStatus(sessionId).then((result) => {
+        if (!active) return;
+        setMessage(result.message);
+        if (result.account) setAccount(result.account);
+        if (["logged_in", "expired", "error"].includes(result.status)) {
+          setSessionId("");
+          setQrUrl("");
+        }
+      }).catch(() => setMessage("查询扫码状态失败。"));
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, account.logged_in]);
+
+  async function createQr() {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (sessionId) await cancelQrLogin(sessionId);
+      const result = await startQrLogin();
+      setMessage(result.message);
+      setSessionId(result.session_id || "");
+      setQrUrl(result.url || "");
+    } catch {
+      setMessage("二维码获取失败，请检查网络后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function run(action: () => Promise<Result>) {
     setBusy(true);
@@ -86,32 +124,11 @@ function SaiboPanel() {
   }
 
   return (
-    <PanelSection title="赛博加速器登录">
-      <div>使用赛博账号登录。账号信息仅保存在这台 Steam Deck 上。</div>
-      <TextField label="手机号" value={phone} disabled={busy} onChange={(event) => setPhone(event.target.value)} />
-      <TextField label="区号" value={areaCode} disabled={busy} onChange={(event) => setAreaCode(event.target.value)} />
-      <ButtonItem
-        layout="below"
-        disabled={busy || !phone.trim() || !areaCode.trim()}
-        onClick={() => void run(() => requestCode(phone.trim(), areaCode.trim()))}
-      >
-        获取短信验证码
-      </ButtonItem>
-      <TextField label="短信验证码" value={smsCode} disabled={busy} onChange={(event) => setSmsCode(event.target.value)} />
-      <ButtonItem
-        layout="below"
-        disabled={busy || !phone.trim() || !smsCode.trim()}
-        onClick={() => void run(() => login(phone.trim(), areaCode.trim(), "sms", smsCode.trim()))}
-      >
-        验证码登录
-      </ButtonItem>
-      <TextField label="密码" value={password} bIsPassword disabled={busy} onChange={(event) => setPassword(event.target.value)} />
-      <ButtonItem
-        layout="below"
-        disabled={busy || !phone.trim() || !password}
-        onClick={() => void run(() => login(phone.trim(), areaCode.trim(), "password", password))}
-      >
-        密码登录
+    <PanelSection title="赛博账号扫码登录">
+      <div>使用微信扫描二维码完成登录。登录令牌仅保存在这台 Steam Deck 上。</div>
+      {qrUrl && <QrCode value={qrUrl} />}
+      <ButtonItem layout="below" disabled={busy} onClick={() => void createQr()}>
+        {qrUrl ? "刷新二维码" : "获取登录二维码"}
       </ButtonItem>
       {message && <div role="status">{message}</div>}
     </PanelSection>

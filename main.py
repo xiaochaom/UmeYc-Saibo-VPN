@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import re
+import secrets
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -23,7 +23,7 @@ API_SERVERS = (
 SIGNING_KEY = "Vldd78plZWqAqSpH"
 CHANNEL = ""
 REQUEST_TIMEOUT = 12
-PHONE_PATTERN = re.compile(r"^[0-9+() -]{5,32}$")
+QR_SESSION_SECONDS = 300
 
 
 class SaiboApi:
@@ -64,6 +64,7 @@ class Plugin:
         except (OSError, ValueError):
             self.state = {}
         self.api = SaiboApi()
+        self.qr_sessions = {}
 
     def _save(self):
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,53 +170,90 @@ class Plugin:
             "account": await self.get_account(),
         }
 
-    async def request_login_code(self, phone, area_code="86"):
-        if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone.strip()):
-            raise ValueError("请输入有效手机号")
-        fields = {
-            "areacode": str(area_code).strip().lstrip("+"),
-            "channel": CHANNEL,
-            "objects": phone.strip(),
-            "type": "1",
-        }
-        try:
-            result = await asyncio.to_thread(
-                self.api.request, "/papi/member/sendCode", fields
-            )
-        except RuntimeError as error:
-            return {"ok": False, "message": f"{error}。赛博接口签名规则尚未验证。"}
-        if self._success(result):
-            return {"ok": True, "message": "验证码请求已提交，请查看短信。"}
-        return {"ok": False, "message": str(result.get("message") or "验证码请求未成功")[:240]}
+    @staticmethod
+    def _find_token(value):
+        if isinstance(value, dict):
+            token = value.get("token")
+            if isinstance(token, str) and token:
+                return token
+            for child in value.values():
+                found = Plugin._find_token(child)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = Plugin._find_token(child)
+                if found:
+                    return found
+        return None
 
-    async def login(self, phone, area_code, mode, credential):
-        if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone.strip()):
-            raise ValueError("请输入有效手机号")
-        if mode not in {"sms", "password"} or not isinstance(credential, str) or not credential:
-            raise ValueError("请填写登录凭据")
-        fields = {
-            "areacode": str(area_code).strip().lstrip("+"),
-            "channel": CHANNEL,
-            "objects": phone.strip(),
-            "type": "1" if mode == "sms" else "2",
-        }
-        fields["code" if mode == "sms" else "password"] = credential
+    async def start_qr_login(self):
+        await self._clear_qr_sessions()
+        session_id = secrets.token_urlsafe(24)
+        serial = secrets.token_hex(16)
         try:
-            result = await asyncio.to_thread(
-                self.api.request, "/papi/member/login", fields
-            )
+            result = await self._api("/papi/member/getWxlogin", {"sn": serial})
         except RuntimeError as error:
-            return {"ok": False, "message": f"{error}。赛博接口签名规则尚未验证。"}
+            return {"ok": False, "message": str(error)}
         data = result.get("data") if isinstance(result.get("data"), dict) else {}
-        token = data.get("token")
-        if self._success(result) and isinstance(token, str) and token:
-            self.state = {"account": phone.strip(), "token": token, "accelerating": False}
+        url = data.get("qrcode_url")
+        if not self._success(result) or not isinstance(url, str) or not url.startswith(("https://", "http://")):
+            return {"ok": False, "message": self._message(result, "二维码获取失败")}
+        self.qr_sessions[session_id] = {
+            "serial": serial,
+            "expires": time.monotonic() + QR_SESSION_SECONDS,
+        }
+        return {
+            "ok": True, "message": "请使用微信扫描二维码。",
+            "session_id": session_id, "url": url,
+        }
+
+    async def get_qr_login_status(self, session_id):
+        session = self.qr_sessions.get(session_id)
+        if not session or time.monotonic() >= session["expires"]:
+            self.qr_sessions.pop(session_id, None)
+            return {"ok": False, "status": "expired", "message": "二维码已过期，请刷新。"}
+        try:
+            result = await self._api("/papi/member/queryWxlogin", {"sn": session["serial"]})
+        except RuntimeError as error:
+            return {"ok": False, "status": "error", "message": str(error)}
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        token = self._find_token(result)
+        if not token and data.get("member_id"):
+            exchange = {
+                "member_id": str(data.get("member_id", "")),
+                "objects": str(data.get("objects") or data.get("wx_openid") or ""),
+            }
+            try:
+                exchanged = await self._api("/papi/member/wxScanLogin", exchange)
+            except RuntimeError as error:
+                return {"ok": False, "status": "error", "message": str(error)}
+            token = self._find_token(exchanged)
+            if not token and not self._success(exchanged):
+                return {"ok": False, "status": "error", "message": self._message(exchanged, "扫码登录失败")}
+        if token:
+            account = str(data.get("objects") or data.get("member_id") or "赛博账号")
+            self.state = {"account": account, "token": token, "accelerating": False}
             self._save()
+            self.qr_sessions.pop(session_id, None)
             refreshed = await self.refresh_account()
-            if refreshed["ok"]:
-                return {"ok": True, "message": "登录成功。", "account": refreshed["account"]}
-            return {"ok": True, "message": "登录成功，账号时长状态暂未读取。", "account": await self.get_account()}
-        return {"ok": False, "message": str(result.get("message") or "登录未成功")[:240]}
+            return {
+                "ok": True, "status": "logged_in", "message": "扫码登录成功。",
+                "account": refreshed.get("account", await self.get_account()),
+            }
+        login_status = data.get("login_status")
+        if login_status in (1, "1", "scanned", "confirmed"):
+            return {"ok": True, "status": "scanned", "message": "已扫码，请在手机上确认登录。"}
+        return {"ok": True, "status": "waiting", "message": "等待扫码登录。"}
+
+    async def cancel_qr_login(self, session_id):
+        self.qr_sessions.pop(session_id, None)
+
+    async def _clear_qr_sessions(self):
+        now = time.monotonic()
+        self.qr_sessions = {
+            key: value for key, value in self.qr_sessions.items() if value["expires"] > now
+        }
 
     async def logout(self):
         if self.state.get("accelerating") is True:
@@ -225,4 +263,4 @@ class Plugin:
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
     async def _unload(self):
-        return None
+        self.qr_sessions.clear()

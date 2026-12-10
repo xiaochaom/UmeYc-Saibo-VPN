@@ -27,21 +27,24 @@ class PluginTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_login_saves_token_without_password(self):
+    def test_qr_login_saves_token(self):
         def request(path, _fields):
-            if path.endswith("/login"):
-                return {"code": 200, "data": {"token": "session-token"}}
+            if path.endswith("getWxlogin"):
+                return {"code": 200, "data": {"qrcode_url": "https://example.test/qr"}}
+            if path.endswith("queryWxlogin"):
+                return {"code": 200, "data": {"token": "session-token", "member_id": 42}}
             return {"code": 200, "data": {"vip_is_stopped": 0}}
 
         self.plugin.api.request = request
-        result = asyncio.run(self.plugin.login("13800138000", "86", "password", "secret"))
-        self.assertTrue(result["ok"])
+        started = asyncio.run(self.plugin.start_qr_login())
+        self.assertTrue(started["ok"])
+        result = asyncio.run(self.plugin.get_qr_login_status(started["session_id"]))
+        self.assertEqual(result["status"], "logged_in")
         stored = json.loads(self.plugin.settings_path.read_text())
         self.assertEqual(stored, {
-            "account": "13800138000", "token": "session-token",
+            "account": "42", "token": "session-token",
             "accelerating": False, "time_paused": False,
         })
-        self.assertNotIn("secret", self.plugin.settings_path.read_text())
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
 
     def test_logout_removes_session(self):
@@ -74,9 +77,10 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["account"]["accelerating"])
 
-    def test_rejects_invalid_phone_before_network(self):
-        with self.assertRaises(ValueError):
-            asyncio.run(self.plugin.request_login_code("not a phone", "86"))
+    def test_expired_qr_session_does_not_query_network(self):
+        self.plugin.qr_sessions["expired"] = {"serial": "abc", "expires": 0}
+        result = asyncio.run(self.plugin.get_qr_login_status("expired"))
+        self.assertEqual(result["status"], "expired")
 
 
 class ApiTests(unittest.TestCase):
@@ -101,7 +105,7 @@ class ApiTests(unittest.TestCase):
         with patch.object(module.time, "time", return_value=1700000000), patch.object(
             module, "urlopen", side_effect=fake_open
         ):
-            result = module.SaiboApi().request("/papi/member/sendCode", {"objects": "13800138000"})
+            result = module.SaiboApi().request("/papi/member/getWxlogin", {"sn": "test-session"})
         body = captured["request"].data.decode()
         self.assertEqual(result["code"], 200)
         self.assertIn("ts=1700000000", body)
