@@ -31,15 +31,15 @@ class PluginTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_code_login_saves_mac_credential_without_code(self):
+    def test_code_login_saves_windows_credential_without_code_or_phone(self):
         seen = []
 
         def request(path, fields):
             seen.append((path, fields))
-            if path == "/mac/member/login":
+            if path == "/papi/member/login":
                 return {
                     "code": 100100,
-                    "data": {"member_id": "42", "token": "real-api-token"},
+                    "data": {"token": "real-api-token", "is_password": 0},
                 }
             return {
                 "code": 100100,
@@ -50,10 +50,9 @@ class PluginTests(unittest.TestCase):
         result = asyncio.run(self.plugin.login_with_code("13800138000", "123456", "86"))
         self.assertTrue(result["ok"])
         stored = json.loads(self.plugin.settings_path.read_text())
-        self.assertEqual(stored["account"], "42")
         self.assertEqual(stored["display_account"], "138****8000")
         self.assertEqual(stored["token"], "real-api-token")
-        self.assertEqual(stored["credential_source"], "mac_code")
+        self.assertEqual(stored["credential_source"], "windows_code")
         self.assertFalse(stored["accelerating"])
         self.assertFalse(stored["time_paused"])
         self.assertNotIn("code", stored)
@@ -61,9 +60,10 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(stored["client_uuid"], self.plugin.api.client_uuid)
         self.assertEqual(self.plugin.settings_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(seen[0], (
-            "/mac/member/login",
+            "/papi/member/login",
             {
-                "channel": "mac_official",
+                "areacode": "86",
+                "channel": "官方绿色包",
                 "code": "123456",
                 "objects": "13800138000",
                 "password": "0",
@@ -71,11 +71,11 @@ class PluginTests(unittest.TestCase):
             },
         ))
         self.assertEqual(seen[1], (
-            "/mac/member/getServerTime",
-            {"member_id": "42", "token": "real-api-token"},
+            "/papi/member/getServerTime",
+            {"token": "real-api-token"},
         ))
 
-    def test_send_login_code_uses_mac_endpoint(self):
+    def test_send_login_code_uses_windows_endpoint(self):
         seen = {}
 
         def request(path, fields):
@@ -87,7 +87,7 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("赛博服务器返回", result["message"])
         self.assertEqual(seen, {
-            "path": "/mac/member/sendCode",
+            "path": "/papi/member/sendCode",
             "fields": {"areacode": "86", "objects": "13800138000", "type": "11"},
         })
 
@@ -181,9 +181,92 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result["account"]["remaining_seconds"], 90061)
         self.assertEqual(result["account"]["membership_status"], "available")
         self.assertEqual(seen, {
-            "path": "/mac/member/getServerTime",
-            "fields": {"member_id": "42", "token": "session-token"},
+            "path": "/papi/member/getServerTime",
+            "fields": {"token": "session-token"},
         })
+
+    def test_game_catalog_uses_official_hot_game_endpoint_without_token(self):
+        self.plugin.state = {"account": "42", "token": "mac-session-token"}
+        seen = {}
+
+        def request(path, fields):
+            seen.update({"path": path, "fields": fields})
+            return {
+                "code": 100100,
+                "data": {
+                    "list": [
+                        {
+                            "game_id": 10,
+                            "game_zone_id": 20,
+                            "server_id": 30,
+                            "name": "Windows 游戏",
+                            "server_name": "国服",
+                        }
+                    ]
+                },
+            }
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.get_game_catalog(""))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["games"][0]["name"], "Windows 游戏")
+        self.assertEqual(seen, {
+            "path": "/papi/game/getNewGameList",
+            "fields": {"game_tag": "推荐游戏", "page_index": "1", "page_size": "18"},
+        })
+        self.assertNotIn("mac-session-token", repr(seen))
+
+    def test_game_catalog_search_uses_official_keyword_endpoint(self):
+        self.plugin.state = {"account": "42", "token": "mac-session-token"}
+        seen = {}
+
+        def request(path, fields):
+            seen.update({"path": path, "fields": fields})
+            return {"code": 100100, "data": {"list": []}}
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.get_game_catalog("  Apex  "))
+        self.assertTrue(result["ok"])
+        self.assertEqual(seen, {
+            "path": "/papi/game/searchGameCategoryList",
+            "fields": {"keywords": "Apex"},
+        })
+
+    def test_game_zones_uses_official_category_endpoint(self):
+        self.plugin.state = {"account": "42", "token": "mac-session-token"}
+        seen = {}
+
+        def request(path, fields):
+            seen.update({"path": path, "fields": fields})
+            return {
+                "code": 100100,
+                "data": {
+                    "list": [
+                        {
+                            "game_id": "549",
+                            "game_zone_id": "10064",
+                            "server_id": "3",
+                            "name": "APEX英雄",
+                            "server_name": "steam服(新加坡)",
+                        }
+                    ]
+                },
+            }
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.get_game_zones("549"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["games"][0]["server_name"], "steam服(新加坡)")
+        self.assertEqual(seen, {
+            "path": "/papi/game/gameListByCategory",
+            "fields": {"game_id": "549"},
+        })
+
+    def test_game_zones_rejects_invalid_id_without_network(self):
+        self.plugin.state = {"account": "42", "token": "mac-session-token"}
+        self.plugin.api.request = lambda *_args: self.fail("API request must not be sent")
+        with self.assertRaisesRegex(ValueError, "游戏 ID"):
+            asyncio.run(self.plugin.get_game_zones("549/../../bad"))
 
     def test_select_game_saves_game_and_zone_but_not_a_fake_node(self):
         self.plugin.state = {"account": "42", "token": "session-token"}
@@ -199,22 +282,124 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result["account"]["selected_zone"]["name"], "测试区服")
         self.assertIsNone(result["account"]["selected_node"])
 
+    def test_get_nodes_uses_windows_line_endpoints_and_hides_credentials(self):
+        self.plugin.state = {
+            "token": "session-token",
+            "selected_zone": {"game_zone_id": "4877", "server_id": "2", "name": "韩服"},
+        }
+        seen = []
+
+        def request(path, fields):
+            seen.append((path, fields))
+            if path == "/papi/game/getNewGameAcceInfo":
+                return {"code": 100100, "data": {"modes": "1,4,5,6"}}
+            return {
+                "code": 100100,
+                "data": {
+                    "line_list": [{
+                        "line_id": "9",
+                        "area_id": "3",
+                        "name": "推荐线路",
+                        "line_ping": "42",
+                        "is_default": "1",
+                        "protocol_type": "udp",
+                        "entrance_ip": "192.0.2.1",
+                        "port": "1234",
+                        "username": "secret-user",
+                        "password": "secret-password",
+                    }]
+                },
+            }
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.get_nodes())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["nodes"], [{
+            "line_id": "9",
+            "name": "推荐线路",
+            "area_id": "3",
+            "ping": 42,
+            "is_default": True,
+            "protocol_type": "udp",
+        }])
+        self.assertNotIn("secret", repr(result))
+        self.assertNotIn("192.0.2.1", repr(result))
+        self.assertEqual(seen[0], (
+            "/papi/game/getNewGameAcceInfo",
+            {"game_zone_id": "4877", "is_speed": "1", "token": "session-token"},
+        ))
+        self.assertEqual(seen[1], (
+            "/papi/server/getNewLines",
+            {
+                "game_zone_id": "4877",
+                "is_lowconf": "0",
+                "is_packetcapture": "0",
+                "is_vmachine": "0",
+                "mode": "1",
+                "ping_info": "0",
+                "server_id": "2",
+                "token": "session-token",
+            },
+        ))
+
+    def test_get_nodes_returns_server_rate_limit_message(self):
+        self.plugin.state = {
+            "token": "session-token",
+            "selected_zone": {"game_zone_id": "4877", "server_id": "2", "name": "韩服"},
+        }
+        calls = 0
+
+        def request(_path, _fields):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"code": 100100, "data": {"modes": "1,4"}}
+            return {"code": 100122, "message": "您手速太快了，请重新加速一次吧！", "data": ""}
+
+        self.plugin.api.request = request
+        result = asyncio.run(self.plugin.get_nodes())
+        self.assertFalse(result["ok"])
+        self.assertIn("手速太快", result["message"])
+
+    def test_select_node_only_persists_public_fields(self):
+        self.plugin.state = {
+            "token": "session-token",
+            "selected_zone": {"game_zone_id": "4877", "server_id": "2", "name": "韩服"},
+        }
+        result = asyncio.run(self.plugin.select_node({
+            "line_id": "9",
+            "name": "推荐线路",
+            "ping": 42,
+            "protocol_type": "udp",
+            "username": "must-not-save",
+            "password": "must-not-save",
+        }))
+        self.assertTrue(result["ok"])
+        stored = json.loads(self.plugin.settings_path.read_text())
+        self.assertEqual(stored["selected_node"], {
+            "line_id": "9",
+            "name": "推荐线路",
+            "ping": 42,
+            "protocol_type": "udp",
+        })
+        self.assertNotIn("must-not-save", self.plugin.settings_path.read_text())
+
     def test_acceleration_does_not_report_success_without_tunnel(self):
         self.plugin.state = {"account": "13800138000", "token": "session-token"}
         result = asyncio.run(self.plugin.set_acceleration(True))
         self.assertFalse(result["ok"])
         self.assertFalse(result["account"]["accelerating"])
 
-    def test_client_uuid_uses_mac_format(self):
+    def test_client_uuid_uses_official_format(self):
         self.assertRegex(self.plugin.api.client_uuid, r"^[0-9a-f]{32}$")
 
-    def test_old_qr_credential_is_expired_on_upgrade(self):
+    def test_old_mac_credential_is_expired_on_upgrade(self):
         old_uuid = self.plugin.api.client_uuid
         self.plugin.settings_path.write_text(json.dumps({
             "client_uuid": old_uuid,
             "account": "42",
-            "token": "old-windows-token",
-            "credential_source": "token",
+            "token": "old-mac-token",
+            "credential_source": "mac_code",
         }))
         upgraded = module.Plugin()
         asyncio.run(upgraded._main())
@@ -267,7 +452,19 @@ class ApiTests(unittest.TestCase):
         encrypted = self.encrypt_data(expected, timestamp_prefix=False)
         self.assertEqual(module.SaiboApi.decrypt_data(encrypted), expected)
 
-    def test_request_adds_timestamp_and_signature(self):
+    def test_decrypts_timestamp_prefixed_game_list_when_allowed(self):
+        expected = [{"game_id": "549", "name": "APEX英雄"}]
+        encrypted = self.encrypt_data(expected)
+        self.assertEqual(
+            module.SaiboApi.decrypt_data(encrypted, allow_list=True), expected
+        )
+
+    def test_decrypt_rejects_game_list_by_default(self):
+        encrypted = self.encrypt_data([{"game_id": "549"}])
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            module.SaiboApi.decrypt_data(encrypted)
+
+    def test_windows_request_uses_captured_538_headers_and_lowercase_signature(self):
         captured = {}
 
         class Response:
@@ -278,7 +475,7 @@ class ApiTests(unittest.TestCase):
                 return False
 
             def read(self, _limit):
-                return b'{"code":200}'
+                return b'{"code":100100,"data":{"list":[]}}'
 
         def fake_open(request, timeout, context):
             captured["request"] = request
@@ -291,75 +488,26 @@ class ApiTests(unittest.TestCase):
             module, "urlopen", side_effect=fake_open
         ):
             result = api.request(
-                "/mac/member/login",
-                {
-                    "channel": "mac_official",
-                    "code": "ABC123",
-                    "objects": "13800138000",
-                    "password": "0",
-                    "type": "11",
-                },
-            )
-        body = captured["request"].data.decode()
-        fields = parse_qs(body)
-        unsigned = {
-            key: values[0] for key, values in fields.items() if key != "sign"
-        }
-        canonical = urlencode(sorted(unsigned.items())).lower()
-        expected_sign = hashlib.md5((canonical + module.SIGNING_KEY).encode()).hexdigest()
-        self.assertEqual(result["code"], 200)
-        self.assertEqual(fields["ts"], ["1700000000"])
-        self.assertEqual(fields["sign"], [expected_sign])
-        self.assertEqual(captured["timeout"], module.REQUEST_TIMEOUT)
-        self.assertIs(captured["context"], api.ssl_context)
-        self.assertEqual(
-            captured["request"].get_header("Clientuuid"),
-            "0123456789abcdef0123456789abcdef",
-        )
-        self.assertEqual(captured["request"].get_header("Version"), module.CLIENT_VERSION)
-        self.assertEqual(captured["request"].get_header("Agentid"), "mac_official")
-        self.assertEqual(captured["request"].get_header("Channel"), "mac_official")
-        self.assertEqual(captured["request"].get_header("Systype"), "1")
-        self.assertEqual(captured["request"].get_header("Clientapp"), "3")
-        self.assertEqual(captured["request"].get_header("Apihost"), "1")
-        self.assertEqual(captured["request"].get_header("Userid"), "0")
-
-    def test_authenticated_request_uses_mac_headers_and_lowercase_signature(self):
-        captured = {}
-
-        class Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def read(self, _limit):
-                return b'{"code":100100}'
-
-        def fake_open(request, timeout, context):
-            captured["request"] = request
-            return Response()
-
-        api = module.SaiboApi("0123456789abcdef0123456789abcdef", "42")
-        with patch.object(module.time, "time", return_value=1700000000), patch.object(
-            module, "urlopen", side_effect=fake_open
-        ):
-            api.request(
-                "/mac/member/getServerTime",
-                {"member_id": "42", "token": "Token-With-UPPERCASE"},
+                "/papi/game/newSearchGameList", {"keywords": "Apex Legends"}
             )
 
         fields = parse_qs(captured["request"].data.decode())
         canonical = urlencode(sorted({
-            "member_id": "42",
-            "token": "Token-With-UPPERCASE",
+            "keywords": "Apex Legends",
             "ts": "1700000000",
         }.items())).lower()
         expected_sign = hashlib.md5((canonical + module.SIGNING_KEY).encode()).hexdigest()
+        self.assertEqual(result["code"], 100100)
         self.assertEqual(fields["sign"], [expected_sign])
+        self.assertEqual(captured["request"].get_header("Version"), "538")
         self.assertEqual(captured["request"].get_header("Systype"), "1")
+        self.assertEqual(captured["request"].get_header("Channel"), "1")
+        self.assertEqual(captured["request"].get_header("Apihost"), "1")
+        self.assertEqual(captured["request"].get_header("Clientapp"), "0")
+        self.assertEqual(captured["request"].get_header("Clienttype"), "0")
         self.assertEqual(captured["request"].get_header("Userid"), "0")
+        self.assertEqual(captured["timeout"], module.REQUEST_TIMEOUT)
+        self.assertIs(captured["context"], api.ssl_context)
 
 
 if __name__ == "__main__":

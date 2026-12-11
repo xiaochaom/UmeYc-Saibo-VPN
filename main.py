@@ -23,9 +23,9 @@ API_SERVERS = (
     "https://api7.new.fnjiasu.com.cn",
 )
 # These values and endpoint paths were recovered from the supplied official
-# macOS client and verified against successful requests in its URL cache.
+# Windows 5.3.8 client.
 SIGNING_KEY = "Vldd78plZWqAqSpH"
-CLIENT_VERSION = "213"
+WINDOWS_CLIENT_VERSION = "538"
 REQUEST_TIMEOUT = 12
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
 
@@ -39,7 +39,7 @@ class SaiboApi:
         )
 
     @staticmethod
-    def decrypt_data(value):
+    def decrypt_data(value, allow_list=False):
         """Decode the Base64 + XXTEA response format used by Saibo 5.3.8."""
         if not isinstance(value, str) or not value:
             raise ValueError("Missing encrypted API data")
@@ -81,17 +81,18 @@ class SaiboApi:
         if length > len(decoded) - 4 or length < len(decoded) - 7:
             raise ValueError("Invalid decrypted API data length")
         plaintext = decoded[:length]
-        if len(plaintext) >= 11 and plaintext[:10].isdigit() and plaintext[10:11] == b"{":
+        if len(plaintext) >= 11 and plaintext[:10].isdigit() and plaintext[10:11] in (b"{", b"["):
             plaintext = plaintext[10:]
         try:
             result = json.loads(plaintext.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError("Invalid decrypted API JSON") from error
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) and not (allow_list and isinstance(result, list)):
             raise ValueError("Unexpected decrypted API response")
         return result
 
-    def request(self, path, fields):
+    def request(self, path, fields, user_id="0"):
+        """Call the Windows 5.3.8 API."""
         last_error = None
         for base in API_SERVERS:
             payload = dict(fields)
@@ -103,16 +104,25 @@ class SaiboApi:
                 data=urlencode(payload).encode(),
                 headers={
                     "Accept": "application/json",
-                    "Userid": "0",
+                    "Userid": str(user_id or "0"),
                     "Clientuuid": self.client_uuid,
-                    "Version": CLIENT_VERSION,
-                    "Agentid": "mac_official",
-                    "Channel": "mac_official",
+                    "Version": WINDOWS_CLIENT_VERSION,
+                    "Channel": "1",
                     "Systype": "1",
+                    "Yychannelid": "0",
+                    "Yychannelsign": "0",
                     "Apihost": "1",
                     "Lang": "zh-cn",
-                    "Clientapp": "3",
-                    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                    "Computer": "SteamDeck",
+                    "Outerip": "0.0.0.0",
+                    "Innerip": "0.0.0.0",
+                    "Clientapp": "0",
+                    "Clienttype": "0",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": (
+                        "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; "
+                        "WOW64; Trident/5.0)"
+                    ),
                 },
                 method="POST",
             )
@@ -126,7 +136,7 @@ class SaiboApi:
                 return result
             except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
                 last_error = error
-        raise RuntimeError("无法连接赛博账号服务器") from last_error
+        raise RuntimeError("无法连接赛博 Windows 服务器") from last_error
 
 
 class Plugin:
@@ -142,11 +152,14 @@ class Plugin:
             client_uuid = uuid.uuid4().hex
             self.state["client_uuid"] = client_uuid
             self._save()
-        # v0.3 and earlier stored a Windows/WeChat credential that cannot be
-        # used with the macOS API. Expire it once so the code-login form is
-        # shown instead of presenting a permanently broken logged-in state.
-        if self.state.get("token") and self.state.get("credential_source") != "mac_code":
-            self.state = {"client_uuid": client_uuid}
+        # v0.6 and earlier used a macOS token as the primary session. It is not
+        # accepted by the Windows account/line APIs, so expire it on upgrade.
+        if self.state.get("token") and self.state.get("credential_source") != "windows_code":
+            preserved = {"client_uuid": client_uuid}
+            for key in ("selected_game", "selected_zone"):
+                if isinstance(self.state.get(key), dict):
+                    preserved[key] = self.state[key]
+            self.state = preserved
             self._save()
         self.api = SaiboApi(client_uuid, self.state.get("account", "0"))
 
@@ -203,9 +216,11 @@ class Plugin:
             raise ValueError("请先登录赛博账号")
         return token
 
-    async def _api(self, path, fields):
+    async def _api(self, path, fields, user_id="0"):
         try:
-            return await asyncio.to_thread(self.api.request, path, fields)
+            if str(user_id or "0") == "0":
+                return await asyncio.to_thread(self.api.request, path, fields)
+            return await asyncio.to_thread(self.api.request, path, fields, user_id)
         except RuntimeError as error:
             raise RuntimeError(str(error)) from error
 
@@ -229,7 +244,7 @@ class Plugin:
         account, area_code = self._validate_login(account, area_code)
         try:
             result = await self._api(
-                "/mac/member/sendCode",
+                "/papi/member/sendCode",
                 {"areacode": area_code, "objects": account, "type": "11"},
             )
         except RuntimeError as error:
@@ -243,15 +258,16 @@ class Plugin:
         }
 
     async def login_with_code(self, account, code, area_code="86"):
-        account, _area_code = self._validate_login(account, area_code)
+        account, area_code = self._validate_login(account, area_code)
         code = str(code or "").strip()
         if not re.fullmatch(r"\d{4,8}", code):
             raise ValueError("请输入正确的短信验证码")
         try:
             result = await self._api(
-                "/mac/member/login",
+                "/papi/member/login",
                 {
-                    "channel": "mac_official",
+                    "areacode": area_code,
+                    "channel": "官方绿色包",
                     "code": code,
                     "objects": account,
                     "password": "0",
@@ -264,24 +280,16 @@ class Plugin:
             data = self._data(result)
         except ValueError:
             data = {}
-        member_id = data.get("member_id")
         token = data.get("token")
-        if (
-            not self._success(result)
-            or member_id in (None, "")
-            or not isinstance(token, str)
-            or not token
-        ):
+        if not self._success(result) or not isinstance(token, str) or not token:
             return {"ok": False, "message": self._message(result, "验证码登录失败")}
         self.state = {
             "client_uuid": self.api.client_uuid,
-            "account": str(member_id),
             "display_account": self._masked_account(account),
             "token": token,
-            "credential_source": "mac_code",
+            "credential_source": "windows_code",
             "accelerating": False,
         }
-        self.api.user_id = str(member_id)
         self._save()
         refreshed = await self.refresh_account()
         if refreshed.get("ok"):
@@ -293,10 +301,7 @@ class Plugin:
     async def refresh_account(self):
         token = self._token()
         try:
-            result = await self._api(
-                "/mac/member/getServerTime",
-                {"member_id": str(self.state.get("account") or ""), "token": token},
-            )
+            result = await self._api("/papi/member/getServerTime", {"token": token})
         except RuntimeError as error:
             return {"ok": False, "message": str(error), "account": await self.get_account()}
         try:
@@ -354,10 +359,37 @@ class Plugin:
     async def get_game_catalog(self, keywords=""):
         if not isinstance(keywords, str):
             raise ValueError("游戏搜索词无效")
-        keywords = keywords.strip()[:80].lower()
-        token = self._token()
-        path = "/mac/games/getNewUserGames"
-        fields = {"page_index": "1", "page_size": "1000", "token": token}
+        self._token()
+        keywords = keywords.strip()[:80]
+        if keywords:
+            path = "/papi/game/searchGameCategoryList"
+            fields = {"keywords": keywords}
+        else:
+            path = "/papi/game/getNewGameList"
+            fields = {"game_tag": "推荐游戏", "page_index": "1", "page_size": "18"}
+        result = await self._load_games(path, fields)
+        if not result["ok"]:
+            return result
+        games = {}
+        for game in result["games"]:
+            games.setdefault(game["game_id"], {
+                **game, "game_zone_id": "", "server_id": "", "server_name": "",
+            })
+        result["games"] = list(games.values())
+        result["message"] = f"找到 {len(games)} 个游戏，请选择游戏查看区服。" if games else "官方游戏库没有匹配结果。"
+        return result
+
+    async def get_game_zones(self, game_id):
+        self._token()
+        if not isinstance(game_id, str) or not re.fullmatch(r"[0-9]{1,16}", game_id):
+            raise ValueError("游戏 ID 无效")
+        result = await self._load_games("/papi/game/gameListByCategory", {"game_id": game_id})
+        if result["ok"]:
+            result["games"] = [game for game in result["games"] if game["game_id"] == game_id and game["game_zone_id"]]
+            result["message"] = f"读取到 {len(result['games'])} 个区服，请选择。" if result["games"] else "官方接口没有返回该游戏的区服。"
+        return result
+
+    async def _load_games(self, path, fields):
         try:
             result = await self._api(path, fields)
         except RuntimeError as error:
@@ -369,9 +401,13 @@ class Plugin:
                 "games": [],
             }
         try:
-            data = self._data(result)
+            data = result.get("data")
+            if isinstance(data, str):
+                data = SaiboApi.decrypt_data(data, allow_list=True)
+            if not isinstance(data, (dict, list)):
+                raise ValueError("Unexpected game catalog")
         except ValueError:
-            data = {}
+            return {"ok": False, "message": "官方游戏目录响应解析失败，请稍后重试。", "games": []}
         games = []
         seen = set()
         for item in self._list_data(data):
@@ -383,8 +419,6 @@ class Plugin:
             name = item.get("name") or item.get("game_name") or item.get("en_name")
             server_name = item.get("server_name") or item.get("alias_name") or ""
             if game_id in (None, "") or not isinstance(name, str) or not name.strip():
-                continue
-            if keywords and keywords not in name.lower():
                 continue
             key = (str(game_id), str(zone_id or ""), str(server_id or ""))
             if key in seen:
@@ -399,7 +433,11 @@ class Plugin:
             })
         return {
             "ok": True,
-            "message": "游戏目录已刷新。" if games else "官方接口当前没有返回可选游戏。",
+            "message": (
+                f"官方游戏库返回 {len(games)} 个结果。"
+                if games
+                else "官方游戏库没有返回匹配结果。"
+            ),
             "games": games,
         }
 
@@ -432,6 +470,120 @@ class Plugin:
         self.state.pop("selected_node", None)
         self._save()
         return {"ok": True, "message": "已清除游戏和节点选择。", "account": await self.get_account()}
+
+    async def get_nodes(self):
+        token = self._token()
+        selected_zone = self.state.get("selected_zone")
+        if not isinstance(selected_zone, dict):
+            return {"ok": False, "message": "请先选择游戏区服。", "nodes": []}
+        zone_id = str(selected_zone.get("game_zone_id") or "")
+        server_id = str(selected_zone.get("server_id") or "")
+        if not re.fullmatch(r"[0-9]{1,16}", zone_id) or not re.fullmatch(r"[0-9]{1,16}", server_id):
+            return {"ok": False, "message": "当前区服缺少有效的线路参数，请重新选择区服。", "nodes": []}
+
+        try:
+            info_result = await self._api(
+                "/papi/game/getNewGameAcceInfo",
+                {"game_zone_id": zone_id, "is_speed": "1", "token": token},
+            )
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "nodes": []}
+        try:
+            info = self._data(info_result)
+        except ValueError:
+            info = {}
+        if not self._success(info_result) or not info:
+            return {
+                "ok": False,
+                "message": self._message(info_result, "游戏加速配置读取失败"),
+                "nodes": [],
+            }
+
+        modes = [item for item in str(info.get("modes") or "").split(",") if item.isdigit()]
+        mode = "1" if "1" in modes else modes[0] if modes else "1"
+        try:
+            lines_result = await self._api(
+                "/papi/server/getNewLines",
+                {
+                    "game_zone_id": zone_id,
+                    "is_lowconf": "0",
+                    "is_packetcapture": "0",
+                    "is_vmachine": "0",
+                    "mode": mode,
+                    "ping_info": "0",
+                    "server_id": server_id,
+                    "token": token,
+                },
+            )
+        except RuntimeError as error:
+            return {"ok": False, "message": str(error), "nodes": []}
+        try:
+            lines_data = self._data(lines_result)
+        except ValueError:
+            lines_data = {}
+        if not self._success(lines_result):
+            return {
+                "ok": False,
+                "message": self._message(lines_result, "节点列表读取失败"),
+                "nodes": [],
+            }
+        raw_lines = lines_data.get("line_list") if isinstance(lines_data, dict) else None
+        if not isinstance(raw_lines, list):
+            raw_lines = []
+        nodes = []
+        seen = set()
+        for line in raw_lines:
+            if not isinstance(line, dict):
+                continue
+            line_id = str(line.get("line_id") or "")
+            if not re.fullmatch(r"[0-9]{1,16}", line_id) or line_id in seen:
+                continue
+            seen.add(line_id)
+            name = str(line.get("name") or f"线路 {line_id}").strip()[:120]
+            ping_value = line.get("line_ping")
+            if ping_value in (None, ""):
+                ping_value = line.get("ping")
+            try:
+                ping = int(ping_value)
+            except (TypeError, ValueError):
+                ping = None
+            if ping is not None and (ping < 0 or ping > 60000):
+                ping = None
+            nodes.append({
+                "line_id": line_id,
+                "name": name,
+                "area_id": str(line.get("area_id") or "")[:32],
+                "ping": ping,
+                "is_default": line.get("is_default") in (True, 1, "1", "true"),
+                "protocol_type": str(line.get("protocol_type") or "")[:32],
+            })
+        nodes.sort(key=lambda node: (not node["is_default"], node["ping"] is None, node["ping"] or 0, node["name"]))
+        return {
+            "ok": True,
+            "message": f"读取到 {len(nodes)} 个可用节点，请选择线路。" if nodes else "官方接口没有返回可用节点。",
+            "nodes": nodes,
+        }
+
+    async def select_node(self, node):
+        self._token()
+        if not isinstance(self.state.get("selected_zone"), dict):
+            raise ValueError("请先选择游戏区服")
+        if not isinstance(node, dict):
+            raise ValueError("节点选择无效")
+        line_id = str(node.get("line_id") or "")
+        name = str(node.get("name") or "").strip()[:120]
+        if not re.fullmatch(r"[0-9]{1,16}", line_id) or not name:
+            raise ValueError("节点选择不完整")
+        selected = {"line_id": line_id, "name": name}
+        ping = node.get("ping")
+        if type(ping) is int and 0 <= ping <= 60000:
+            selected["ping"] = ping
+        protocol_type = str(node.get("protocol_type") or "")[:32]
+        if protocol_type:
+            selected["protocol_type"] = protocol_type
+        self.state["selected_node"] = selected
+        self._save()
+        return {"ok": True, "message": f"已选择节点 {name}。", "account": await self.get_account()}
 
     async def set_time_paused(self, paused):
         if type(paused) is not bool:
