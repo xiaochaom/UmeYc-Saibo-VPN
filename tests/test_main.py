@@ -384,6 +384,32 @@ class PluginTests(unittest.TestCase):
         })
         self.assertNotIn("must-not-save", self.plugin.settings_path.read_text())
 
+    def test_configure_test_ss_keeps_password_out_of_settings(self):
+        self.plugin.state = {"token": "session-token"}
+        result = asyncio.run(self.plugin.configure_test_ss(
+            "192.0.2.10", 8388, "aes-128-cfb", "test-only-password", "测试线路"
+        ))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["account"]["test_line_ready"])
+        stored = self.plugin.settings_path.read_text()
+        self.assertNotIn("test-only-password", stored)
+        self.assertNotIn("192.0.2.10", stored)
+        self.assertEqual(json.loads(stored)["selected_node"], {
+            "line_id": "test-ss",
+            "name": "测试线路",
+            "protocol_type": "shadowsocks",
+        })
+
+    def test_clear_test_ss_removes_public_selection(self):
+        self.plugin.state = {"token": "session-token"}
+        asyncio.run(self.plugin.configure_test_ss(
+            "192.0.2.10", 8388, "aes-128-cfb", "test-only-password"
+        ))
+        result = asyncio.run(self.plugin.clear_test_ss())
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["account"]["test_line_ready"])
+        self.assertIsNone(result["account"]["selected_node"])
+
     def test_acceleration_does_not_report_success_without_tunnel(self):
         self.plugin.state = {"account": "13800138000", "token": "session-token"}
         result = asyncio.run(self.plugin.set_acceleration(True))
@@ -508,6 +534,52 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(captured["request"].get_header("Userid"), "0")
         self.assertEqual(captured["timeout"], module.REQUEST_TIMEOUT)
         self.assertIs(captured["context"], api.ssl_context)
+
+    def test_parse_sip002_uri_supports_legacy_cfb(self):
+        userinfo = base64.urlsafe_b64encode(b"aes-128-cfb:test-password").decode().rstrip("=")
+        parsed = module.parse_ss_uri(f"ss://{userinfo}@192.0.2.10:8388#Test")
+        self.assertEqual(parsed, {
+            "server": "192.0.2.10",
+            "server_port": 8388,
+            "method": "aes-128-cfb",
+            "password": "test-password",
+            "name": "Test",
+        })
+
+    def test_parse_sip002_uri_rejects_plugins(self):
+        with self.assertRaisesRegex(ValueError, "带插件"):
+            module.parse_ss_uri("ss://aes-128-cfb:test@192.0.2.10:8388?plugin=obfs-local")
+
+    def test_sing_box_config_routes_private_addresses_directly(self):
+        tunnel = module.SingBoxTunnel("/plugin", "/runtime")
+        config = tunnel.build_config({
+            "server": "192.0.2.10",
+            "server_port": 8388,
+            "method": "aes-128-cfb",
+            "password": "test-password",
+        })
+        self.assertTrue(config["inbounds"][0]["auto_route"])
+        self.assertTrue(config["inbounds"][0]["strict_route"])
+        self.assertEqual(config["route"]["final"], "saibo-ss")
+        self.assertEqual(config["outbounds"][0]["method"], "aes-128-cfb")
+
+    def test_sing_box_rejects_unpinned_binary(self):
+        with tempfile.TemporaryDirectory() as plugin_dir, tempfile.TemporaryDirectory() as runtime_dir:
+            binary = Path(plugin_dir) / "bin" / "sing-box"
+            binary.parent.mkdir()
+            binary.write_bytes(b"not-the-pinned-binary")
+            binary.chmod(0o755)
+            tunnel = module.SingBoxTunnel(plugin_dir, runtime_dir)
+            self.assertFalse(tunnel.available())
+
+    def test_sing_box_stop_removes_secret_runtime_files(self):
+        with tempfile.TemporaryDirectory() as plugin_dir, tempfile.TemporaryDirectory() as runtime_dir:
+            tunnel = module.SingBoxTunnel(plugin_dir, runtime_dir)
+            tunnel.config_path.write_text("secret config")
+            tunnel.log_path.write_text("runtime log")
+            asyncio.run(tunnel.stop())
+            self.assertFalse(tunnel.config_path.exists())
+            self.assertFalse(tunnel.log_path.exists())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 {
   "name": "UmeYc-Saibo-VPN",
   "author": "xiaochaom",
-  "flags": [],
+  "flags": ["root"],
   "api_version": 1,
   "publish": {
     "tags": ["network", "vpn", "saibo"],

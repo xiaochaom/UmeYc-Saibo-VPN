@@ -7,12 +7,14 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import ssl
 import struct
+import subprocess
 import time
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import decky
@@ -28,6 +30,62 @@ SIGNING_KEY = "Vldd78plZWqAqSpH"
 WINDOWS_CLIENT_VERSION = "538"
 REQUEST_TIMEOUT = 12
 SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
+SING_BOX_BINARY_SHA256 = "82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f"
+TUN_INTERFACE = "saibo0"
+TUN_ADDRESS = "172.19.0.1/30"
+SUPPORTED_SS_METHODS = {
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "aes-128-cfb",
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+}
+
+
+def _decode_sip002_userinfo(value):
+    value = unquote(str(value or "")).strip()
+    if ":" in value:
+        return value
+    padding = "=" * (-len(value) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(value + padding).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError("SS 链接认证信息无效") from error
+    if ":" not in decoded:
+        raise ValueError("SS 链接缺少加密方法或密码")
+    return decoded
+
+
+def parse_ss_uri(uri):
+    """Parse a standard SIP002 URI without retaining the original URI."""
+    uri = str(uri or "").strip()
+    if not uri.startswith("ss://") or len(uri) > 4096:
+        raise ValueError("请输入标准 ss:// 链接")
+    parsed = urlsplit(uri)
+    if parsed.scheme != "ss" or not parsed.hostname or parsed.port is None:
+        raise ValueError("SS 链接缺少服务器地址或端口")
+    userinfo = parsed.netloc.rsplit("@", 1)[0] if "@" in parsed.netloc else parsed.username
+    method, password = _decode_sip002_userinfo(userinfo).split(":", 1)
+    method = method.strip().lower()
+    if method not in SUPPORTED_SS_METHODS:
+        raise ValueError(f"暂不支持 SS 加密方法：{method[:80]}")
+    if not password or len(password) > 1024:
+        raise ValueError("SS 密码无效")
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if query.get("plugin", [""])[0]:
+        raise ValueError("测试版暂不支持带插件的 Shadowsocks 线路")
+    name = unquote(parsed.fragment or "标准 Shadowsocks 测试线路").strip()[:120]
+    return {
+        "server": parsed.hostname,
+        "server_port": parsed.port,
+        "method": method,
+        "password": password,
+        "name": name or "标准 Shadowsocks 测试线路",
+    }
 
 
 class SaiboApi:
@@ -139,6 +197,152 @@ class SaiboApi:
         raise RuntimeError("无法连接赛博 Windows 服务器") from last_error
 
 
+class SingBoxTunnel:
+    """Manage one root-owned sing-box TUN process and its secret files."""
+
+    def __init__(self, plugin_dir, runtime_dir):
+        self.plugin_dir = Path(plugin_dir)
+        self.runtime_dir = Path(runtime_dir)
+        self.binary = self.plugin_dir / "bin" / "sing-box"
+        self.config_path = self.runtime_dir / "sing-box.json"
+        self.log_path = self.runtime_dir / "sing-box.log"
+        self.process = None
+        self.binary_verified = False
+        if self.binary.is_file():
+            self.binary.chmod(0o755)
+
+    def available(self):
+        if not self.binary.is_file() or not os.access(self.binary, os.X_OK):
+            return False
+        if not self.binary_verified:
+            digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+            if digest != SING_BOX_BINARY_SHA256:
+                return False
+            self.binary_verified = True
+        return True
+
+    def running(self):
+        return self.process is not None and self.process.poll() is None
+
+    def build_config(self, line):
+        return {
+            "log": {
+                "level": "info",
+                "output": str(self.log_path),
+                "timestamp": True,
+            },
+            "inbounds": [{
+                "type": "tun",
+                "tag": "saibo-tun",
+                "interface_name": TUN_INTERFACE,
+                "address": [TUN_ADDRESS],
+                "mtu": 1500,
+                "auto_route": True,
+                "strict_route": True,
+                "stack": "system",
+            }],
+            "outbounds": [
+                {
+                    "type": "shadowsocks",
+                    "tag": "saibo-ss",
+                    "server": line["server"],
+                    "server_port": line["server_port"],
+                    "method": line["method"],
+                    "password": line["password"],
+                },
+                {"type": "direct", "tag": "direct"},
+            ],
+            "route": {
+                "rules": [{
+                    "ip_is_private": True,
+                    "action": "route",
+                    "outbound": "direct",
+                }],
+                "final": "saibo-ss",
+                "auto_detect_interface": True,
+            },
+        }
+
+    def _cleanup_files(self):
+        for path in (self.config_path, self.log_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    async def start(self, line):
+        if self.running():
+            raise RuntimeError("加速隧道已经在运行")
+        if os.geteuid() != 0:
+            raise RuntimeError("插件后端没有 root 权限，无法创建 SteamOS TUN")
+        if not Path("/dev/net/tun").exists():
+            raise RuntimeError("SteamOS 未提供 /dev/net/tun")
+        if not self.available():
+            raise RuntimeError("插件缺少 sing-box Linux 运行组件")
+
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.runtime_dir.chmod(0o700)
+        self._cleanup_files()
+        old_umask = os.umask(0o077)
+        try:
+            self.config_path.write_text(
+                json.dumps(self.build_config(line), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self.config_path.chmod(0o600)
+        finally:
+            os.umask(old_umask)
+
+        try:
+            check = await asyncio.to_thread(
+                subprocess.run,
+                [str(self.binary), "check", "-c", str(self.config_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if check.returncode != 0:
+                raise RuntimeError("sing-box 拒绝了 Shadowsocks 配置")
+            self.process = subprocess.Popen(
+                [str(self.binary), "run", "-c", str(self.config_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(40):
+                await asyncio.sleep(0.1)
+                if self.process.poll() is not None:
+                    raise RuntimeError("sing-box 启动后立即退出")
+                if Path(f"/sys/class/net/{TUN_INTERFACE}").exists():
+                    self.config_path.unlink(missing_ok=True)
+                    return
+            raise RuntimeError("SteamOS TUN 接口未在预期时间内创建")
+        except Exception:
+            await self.stop()
+            raise
+
+    async def stop(self):
+        process = self.process
+        self.process = None
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.to_thread(process.wait, 5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await asyncio.to_thread(process.wait)
+        self._cleanup_files()
+
+
 class Plugin:
     async def _main(self):
         self.settings_path = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json"
@@ -162,6 +366,15 @@ class Plugin:
             self.state = preserved
             self._save()
         self.api = SaiboApi(client_uuid, self.state.get("account", "0"))
+        plugin_dir = getattr(decky, "DECKY_PLUGIN_DIR", "") or Path(__file__).resolve().parent
+        runtime_dir = (
+            getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", "")
+            or self.settings_path.parent / "runtime"
+        )
+        self.tunnel = SingBoxTunnel(plugin_dir, runtime_dir)
+        self.test_ss_line = None
+        if self.state.pop("accelerating", None) is not None:
+            self._save()
 
     def _save(self):
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,10 +398,12 @@ class Plugin:
             "membership_status": self.state.get("membership_status", "unknown") if token else "unknown",
             "remaining_seconds": self.state.get("remaining_seconds") if token else None,
             "membership_end_time": self.state.get("membership_end_time") if token else None,
-            "accelerating": self.state.get("accelerating") is True if token else False,
+            "accelerating": self.tunnel.running() if token else False,
             "selected_game": self.state.get("selected_game") if token else None,
             "selected_zone": self.state.get("selected_zone") if token else None,
             "selected_node": self.state.get("selected_node") if token else None,
+            "tunnel_ready": self.tunnel.available(),
+            "test_line_ready": self.test_ss_line is not None,
         }
 
     @staticmethod
@@ -585,6 +800,65 @@ class Plugin:
         self._save()
         return {"ok": True, "message": f"已选择节点 {name}。", "account": await self.get_account()}
 
+    async def configure_test_ss(self, server, port, method, password, name="标准 Shadowsocks 测试线路"):
+        self._token()
+        if self.tunnel.running():
+            return {"ok": False, "message": "请先停止当前加速。", "account": await self.get_account()}
+        server = str(server or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}|[0-9A-Fa-f:]{2,45}", server):
+            raise ValueError("SS 服务器地址无效")
+        try:
+            port = int(port)
+        except (TypeError, ValueError) as error:
+            raise ValueError("SS 端口无效") from error
+        method = str(method or "").strip().lower()
+        password = str(password or "")
+        if not 1 <= port <= 65535:
+            raise ValueError("SS 端口无效")
+        if method not in SUPPORTED_SS_METHODS:
+            raise ValueError(f"暂不支持 SS 加密方法：{method[:80]}")
+        if not password or len(password) > 1024:
+            raise ValueError("SS 密码无效")
+        name = str(name or "标准 Shadowsocks 测试线路").strip()[:120]
+        self.test_ss_line = {
+            "server": server,
+            "server_port": port,
+            "method": method,
+            "password": password,
+            "name": name or "标准 Shadowsocks 测试线路",
+        }
+        self.state["selected_node"] = {
+            "line_id": "test-ss",
+            "name": self.test_ss_line["name"],
+            "protocol_type": "shadowsocks",
+        }
+        self._save()
+        return {
+            "ok": True,
+            "message": "标准 Shadowsocks 测试线路已载入内存，密码不会写入设置或返回前端。",
+            "account": await self.get_account(),
+        }
+
+    async def configure_test_ss_uri(self, uri):
+        line = parse_ss_uri(uri)
+        return await self.configure_test_ss(
+            line["server"],
+            line["server_port"],
+            line["method"],
+            line["password"],
+            line["name"],
+        )
+
+    async def clear_test_ss(self):
+        if self.tunnel.running():
+            return {"ok": False, "message": "请先停止当前加速。", "account": await self.get_account()}
+        self.test_ss_line = None
+        selected = self.state.get("selected_node")
+        if isinstance(selected, dict) and selected.get("line_id") == "test-ss":
+            self.state.pop("selected_node", None)
+            self._save()
+        return {"ok": True, "message": "测试线路已从内存清除。", "account": await self.get_account()}
+
     async def set_time_paused(self, paused):
         if type(paused) is not bool:
             raise ValueError("暂停状态无效")
@@ -620,11 +894,20 @@ class Plugin:
             raise ValueError("加速状态无效")
         self._token()
         if not enabled:
-            if self.state.get("accelerating") is not True:
+            if not self.tunnel.running():
                 return {"ok": True, "message": "当前未启用加速。", "account": await self.get_account()}
-            self.state["accelerating"] = False
-            self._save()
+            await self.tunnel.stop()
             return {"ok": True, "message": "加速已停止。", "account": await self.get_account()}
+        if self.test_ss_line is not None:
+            try:
+                await self.tunnel.start(self.test_ss_line)
+            except RuntimeError as error:
+                return {"ok": False, "message": str(error), "account": await self.get_account()}
+            return {
+                "ok": True,
+                "message": "标准 Shadowsocks TUN 已建立，TCP/UDP 流量已交由 sing-box 转发。",
+                "account": await self.get_account(),
+            }
         selected_game = self.state.get("selected_game")
         selected_zone = self.state.get("selected_zone")
         selected_node = self.state.get("selected_node")
@@ -644,7 +927,7 @@ class Plugin:
         }
 
     async def logout(self):
-        if self.state.get("accelerating") is True:
+        if self.tunnel.running():
             return {"ok": False, "message": "请先停止加速再退出登录。", "account": await self.get_account()}
         self.state = {"client_uuid": self.api.client_uuid}
         self.api.user_id = "0"
@@ -652,4 +935,5 @@ class Plugin:
         return {"ok": True, "message": "已退出登录。", "account": await self.get_account()}
 
     async def _unload(self):
-        pass
+        await self.tunnel.stop()
+        self.test_ss_line = None

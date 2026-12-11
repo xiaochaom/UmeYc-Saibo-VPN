@@ -7,7 +7,15 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 root = Path(__file__).resolve().parent.parent
 name = json.loads((root / "plugin.json").read_text(encoding="utf-8"))["name"]
-required = ("plugin.json", "package.json", "main.py", "dist/index.js", "README.md")
+required = (
+    "plugin.json",
+    "package.json",
+    "main.py",
+    "dist/index.js",
+    "bin/sing-box",
+    "README.md",
+    "PROGRESS.md",
+)
 for relative in required:
     if not (root / relative).is_file():
         raise SystemExit(f"Missing {relative}; build the frontend first")
