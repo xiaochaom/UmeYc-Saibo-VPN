@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import time
 
@@ -73,6 +74,20 @@ def conflicting_tunnel():
     return any(Path("/sys/class/net", name).exists() for name in ("Meta", "clash0", "saibo0"))
 
 
+def stopped_by_user(started):
+    # acceld 1.0.2 exposes the stop reason in its journal, not accel.status.
+    if not started:
+        return False
+    try:
+        result = subprocess.run([
+            "/usr/bin/journalctl", "-b", "-u", "acceld.service", "-q", "--no-pager",
+            "--since", f"@{started:.6f}", "-n", "1", "-o", "cat", "-g", "停止加速.*user_stop",
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1)
+        return b"user_stop" in result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def steam_game(game):
     return game["name"].lower() == "steam" or game["game_id"] == "1199"
 
@@ -100,6 +115,8 @@ class Controller:
         self.retry_at = 0
         self.notice = ""
         self.pause_on_lock = False
+        self.auto_recover = True
+        self.recovering = None
         self.locked = False
         self.sleeping = False
         self.resume_after = 0
@@ -111,6 +128,7 @@ class Controller:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             self.profiles = saved["profiles"]
             self.pause_on_lock = saved.get("pause_on_lock", self.pause_on_lock)
+            self.auto_recover = saved.get("auto_recover", self.auto_recover)
             if saved.get("boot") == self.boot:
                 self.owner = saved.get("owner")
                 self.steam = bool(saved.get("steam") and "steam" in self.profiles and (
@@ -120,7 +138,7 @@ class Controller:
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         state = dict(profiles=self.profiles, steam=self.steam, owner=self.owner, boot=self.boot,
-                     pause_on_lock=self.pause_on_lock, paused=sorted(self.paused),
+                     pause_on_lock=self.pause_on_lock, auto_recover=self.auto_recover, paused=sorted(self.paused),
                      resume_steam=self.steam and self.blocked())
         with tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", encoding="utf-8", delete=False) as f:
             json.dump(state, f, ensure_ascii=False)
@@ -147,7 +165,10 @@ class Controller:
                 "line_name": str(profile.get("line_name") or "")[:100],
                 "enabled": bool(profile.get("enabled", True)),
             }
-        self.paused.discard(key)
+        if profile is None or not self.profiles[key]["enabled"]:
+            self.paused.discard(key)
+            if self.recovering == key:
+                self.cancel_recovery()
         self.save()
 
     def observe(self, running, launch=None):
@@ -157,6 +178,8 @@ class Controller:
         if launch and launch not in live and self.profiles.get(launch, {}).get("enabled"):
             self.pending[launch] = now + 45
         self.running = live + list(self.pending)
+        if self.recovering and self.recovering not in self.running:
+            self.cancel_recovery()
         if not self.blocked() and self.paused.difference(self.running):
             self.paused.intersection_update(self.running)
             self.save()
@@ -167,7 +190,8 @@ class Controller:
     def screen_changed(self, locked):
         if self.locked != locked:
             self.locked = locked
-            self.retry_at = 0
+            if not self.recovering:
+                self.retry_at = 0
             if not locked:
                 self.resume_after = max(self.resume_after, time.monotonic() + 1)
 
@@ -198,6 +222,8 @@ class Controller:
         if games:
             if self.owner and self.owner["key"] in games:
                 return self.owner["key"]
+            if self.recovering in games:
+                return self.recovering
             return games[0]
         if self.steam:
             return "steam"
@@ -206,15 +232,33 @@ class Controller:
     def game_active(self):
         return self.desired() not in (None, "steam") or bool(self.owner and self.owner["key"] != "steam")
 
+    def cancel_recovery(self, pause=False):
+        key = self.recovering
+        self.recovering = None
+        self.last_failure = None
+        self.retry_at = 0
+        self.notice = ""
+        if pause and key in self.running:
+            self.paused.add(key)
+            self.save()
+
     def inspect(self):
         status = rpc("accel.status")
-        if self.owner and self.owner["pid"] != status.get("pid"):
-            # The user may have stopped or replaced our tunnel in the official client.
+        idle = status.get("state") == "idle"
+        if self.recovering and not self.owner and status.get("state") == "accelerating":
+            self.cancel_recovery(pause=True)
+        replaced = status.get("state") == "accelerating" and status.get("pid")
+        if self.owner and (idle or (replaced and self.owner["pid"] != replaced)):
             key = self.owner["key"]
             if key == "steam":
                 self.steam = False
-            elif key in self.running:
-                self.paused.add(key)
+            elif key in self.running and key not in self.paused and self.profiles.get(key, {}).get("enabled"):
+                if idle and self.auto_recover and not stopped_by_user(self.owner.get("started")):
+                    self.recovering = key
+                    self.retry_at = time.monotonic() + 3
+                    self.last_failure = key
+                else:
+                    self.paused.add(key)
             self.finish_session()
         return status
 
@@ -236,7 +280,7 @@ class Controller:
         if not self.owner:
             return
         state = self.inspect()
-        if not self.owner or state.get("state") == "idle":
+        if not self.owner or state.get("pid") != self.owner["pid"]:
             return
         rpc("accel.stop")
         if rpc("accel.status").get("state") != "idle":
@@ -247,6 +291,8 @@ class Controller:
         status = self.inspect()
         if self.desired() != key:
             return
+        if self.recovering and (self.sleeping or time.monotonic() < max(self.retry_at, self.resume_after)):
+            return
         if status.get("state") != "idle" and not self.owner:
             if key:
                 raise ServiceError("已有外部加速会话，请先在原客户端停止")
@@ -256,6 +302,8 @@ class Controller:
             return
         profile = self.profiles[key]
         if self.owner and self.owner["key"] == key and self.owner["profile"] == profile:
+            if status.get("state") == "accelerating" and status.get("pid") == self.owner["pid"]:
+                self.recovering = None
             return
         # A game takes over permanently. Drop Steam before requesting a game route.
         if key != "steam" and self.steam:
@@ -268,17 +316,19 @@ class Controller:
         params = self.start_params(profile)
         self.stop_owned()
         balance = self.refresh_balance()
-        if rpc("accel.status").get("state") != "idle":
+        if self.inspect().get("state") != "idle":
             raise ServiceError("赛博正在使用中")
+        started = time.time()
         result = rpc("accel.start", **params)
         if not result.get("pid"):
             raise ServiceError("赛博未返回隧道进程")
-        self.owner = dict(key=key, pid=result["pid"], profile=profile,
+        self.owner = dict(key=key, pid=result["pid"], profile=profile, started=started,
                           initial_seconds=balance["pausable"] if balance else None)
         self.save()
         current = self.inspect()
         if not self.owner or current.get("state") != "accelerating":
             raise ServiceError("启动加速失败，请检查会员状态和线路")
+        self.recovering = None
 
     def sync(self, force=False):
         blocked = self.blocked()
@@ -296,7 +346,7 @@ class Controller:
             self.notice = ""
             return ""
         now = time.monotonic()
-        if not force and self.last_failure == key and now < self.retry_at:
+        if not force and not self.recovering and self.last_failure == key and now < self.retry_at:
             return ""
         previous = self.owner
         try:
@@ -308,8 +358,10 @@ class Controller:
             message = str(exc)
             changed = self.notice != message
             self.last_failure, self.notice = key, message
-            self.retry_at = now + (4 if blocked or now < self.resume_after + 35 else 25)
+            self.retry_at = time.monotonic() + (4 if blocked or self.recovering or now < self.resume_after + 35 else 25)
             return message if changed or force else ""
+        if self.recovering:
+            return ""
         self.last_failure = None
         self.retry_at = 0
         self.notice = ""
@@ -323,7 +375,8 @@ class Controller:
         result = dict(profiles=self.profiles, online=False, logged_in=False, steam=self.steam,
                       active="", line="", game="", notice=self.notice, paused=list(self.paused),
                       game_active=self.game_active(), pid=0, pause_on_lock=self.pause_on_lock,
-                      locked=self.blocked(), balance=None, balance_error=False, last_stop=None)
+                      locked=self.blocked(), auto_recover=self.auto_recover, recovering=self.recovering,
+                      balance=None, balance_error=False, last_stop=None)
         try:
             logged = rpc("auth.state").get("logged_in", False)
             state = self.inspect()
@@ -334,7 +387,7 @@ class Controller:
                 self.refresh_balance()
             self.external_pid = external
             result.update(online=True, logged_in=logged, steam=self.steam, paused=list(self.paused),
-                          game_active=self.game_active(), balance=self.balance,
+                          game_active=self.game_active(), recovering=self.recovering, balance=self.balance,
                           balance_error=self.balance_error, last_stop=self.last_stop)
             if state.get("state") == "accelerating":
                 result.update(active=self.owner["key"] if self.owner else "external",
@@ -420,6 +473,15 @@ class Plugin:
             return self.controller.sync(force=True)
         return await self._locked(change)
 
+    async def set_auto_recover(self, enabled):
+        def change():
+            self.controller.auto_recover = bool(enabled)
+            if not enabled and self.controller.recovering:
+                self.controller.cancel_recovery(pause=True)
+            self.controller.save()
+            return ""
+        return await self._locked(change)
+
     async def games(self):
         return await asyncio.to_thread(catalog)
 
@@ -483,6 +545,8 @@ class Plugin:
             if key not in ctrl.running:
                 raise ServiceError("游戏已退出")
             if paused:
+                if ctrl.recovering == key:
+                    ctrl.cancel_recovery()
                 ctrl.paused.add(key)
             else:
                 ctrl.paused.discard(key)

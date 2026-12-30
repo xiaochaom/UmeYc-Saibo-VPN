@@ -19,10 +19,12 @@ type State = {
   profiles: Record<string, Profile>; logged_in: boolean; online: boolean; steam: boolean;
   active: string; game: string; line: string; notice: string; paused: string[]; game_active: boolean;
   pid: number; pause_on_lock: boolean; locked: boolean; balance: Balance | null; balance_error: boolean;
+  auto_recover: boolean; recovering: string | null;
   last_stop: { pid: number; seconds: number | null; locked: boolean; balance: Balance | null } | null;
 };
 const panel = callable<[boolean], State>("panel");
 const setPauseOnLock = callable<[boolean], string>("set_pause_on_lock");
+const setAutoRecover = callable<[boolean], string>("set_auto_recover");
 const loadCatalog = callable<[], Game[]>("games");
 const loadLines = callable<[Game], Line[]>("routes");
 const configure = callable<[string, Profile | null], string>("configure");
@@ -261,17 +263,19 @@ function Panel() {
     if (!busy && state?.logged_in && listView.focus && !editor) restoreFocus();
   }, [busy, state, games]);
   const info = error || state?.notice;
+  const gameKey = state?.recovering || (state?.active !== "steam" && state?.active !== "external" ? state?.active : "");
   const status = <PanelSection title="赛博加速器">
     <PanelSectionRow>
       <div style={{ padding: "6px 0", overflowWrap: "anywhere" }}>
         {!state ? "正在连接…" : !state.online ? "后台服务不可用" : !state.logged_in ? "请登录赛博账号" :
           state.active ? <><b style={{ color: "#96e8bf" }}>{state.game} 加速中</b>
-            <div>{state.line}{state.active === "external" && " · 外部会话"}</div></> : "当前未加速"}
+            <div>{state.line}{state.active === "external" && " · 外部会话"}</div></> :
+            state.recovering ? "正在恢复 " + state.profiles[state.recovering]?.name + " 加速…" : "当前未加速"}
         {info && <div role="alert" style={{ color: "#ffc28f", marginTop: 6 }}>{info}</div>}
       </div>
     </PanelSectionRow>
-    {state?.active && state.active !== "steam" && state.active !== "external" &&
-      <ButtonItem disabled={busy} layout="below" onClick={() => void run(() => pauseGame(state.active, true))}>暂停本局加速</ButtonItem>}
+    {gameKey && <ButtonItem disabled={busy} layout="below"
+      onClick={() => void run(() => pauseGame(gameKey, true))}>暂停本局加速</ButtonItem>}
     {state?.paused.map(key => <ButtonItem key={key} disabled={busy} layout="below" onClick={() => void run(() => pauseGame(key, false))}>
       恢复 {state.profiles[key]?.name} 加速
     </ButtonItem>)}
@@ -330,6 +334,9 @@ function Panel() {
         description={state.balance ? "更新于 " + new Date(state.balance.updated * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : ""}>刷新时长</ButtonItem>
       <ToggleField label="锁屏暂停，解锁恢复" bottomSeparator="standard" checked={state.pause_on_lock} disabled={busy}
         onChange={value => void run(() => setPauseOnLock(value))} />
+      <ToggleField label="异常断线自动恢复" bottomSeparator="standard" checked={state.auto_recover} disabled={busy}
+        description="游戏仍在运行时自动重连。暂停本局后不再重试。"
+        onChange={value => void run(() => setAutoRecover(value))} />
     </PanelSection>
     <PanelSection title="Steam 加速">
       <ButtonItem layout="below" disabled={busy || steamLocked}

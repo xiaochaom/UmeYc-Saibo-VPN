@@ -60,6 +60,7 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         main.decky.DECKY_PLUGIN_SETTINGS_DIR = self.path.name
         self.daemon = FakeDaemon()
         for mock in (patch.object(main, "rpc", self.daemon.rpc),
+                     patch.object(main, "stopped_by_user", return_value=False),
                      patch.object(main, "conflicting_tunnel", return_value=False)):
             mock.start()
             self.addCleanup(mock.stop)
@@ -67,6 +68,139 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin._main()
         self.profile = dict(name="Warframe", game=self.daemon.targets[0])
         await self.plugin.configure("230410", self.profile)
+
+    async def drop_game(self):
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+        self.daemon.pid = 0
+        self.daemon.seconds -= 35
+        await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["recovering"], "230410")
+        self.assertEqual(len(self.daemon.starts), 1)
+
+    async def test_recovery_defaults_and_disabled_persist(self):
+        self.assertTrue((await self.plugin.panel())["auto_recover"])
+        self.plugin.controller.path.write_text('{"profiles": {}, "pause_on_lock": true}')
+        await self.plugin._main()
+        self.assertTrue((await self.plugin.panel())["auto_recover"])
+        await self.plugin.set_auto_recover(False)
+        await self.plugin._main()
+        self.assertFalse((await self.plugin.panel())["auto_recover"])
+        self.assertTrue((await self.plugin.panel())["pause_on_lock"])
+        await self.plugin.configure("230410", self.profile)
+        await self.plugin.sync_games([230410])
+        self.daemon.pid = 0
+        await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
+        self.assertFalse(self.daemon.pid)
+
+    async def test_drop_retry_and_preserve_route_and_deduction(self):
+        await self.plugin.configure("230410", dict(self.profile, line_id="1"))
+        await self.drop_game()
+        self.daemon.online = False
+        self.plugin.controller.retry_at = 0
+        self.assertIn("线路", await self.plugin.sync_games([230410]))
+        self.daemon.online = True
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        self.plugin.controller.retry_at = 0
+        await asyncio.gather(*(self.plugin.sync_games([230410]) for _ in range(3)))
+        snap = await self.plugin.panel()
+        self.assertIsNone(snap["recovering"])
+        self.assertEqual(snap["active"], "230410")
+        self.assertEqual([x["line_id"] for x in self.daemon.starts], ["1", "1"])
+        self.assertEqual(snap["last_stop"]["seconds"], 35)
+        self.daemon.seconds -= 7
+        await self.plugin.sync_games([])
+        self.assertEqual((await self.plugin.panel())["last_stop"]["seconds"], 7)
+
+    async def test_drop_observed_by_panel_while_sleeping(self):
+        await self.plugin.sync_games([230410])
+        await self.plugin._sleep_event(True)
+        self.daemon.pid = 0
+        self.assertEqual((await self.plugin.panel())["recovering"], "230410")
+        self.plugin.controller.retry_at = 0
+        await self.plugin.sync_games([230410], locked=True)
+        self.assertFalse(self.daemon.pid)
+        await self.plugin._sleep_event(False)
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        self.plugin.controller.resume_after = 0
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+
+    async def test_recovery_respects_lock_pause(self):
+        await self.plugin.set_pause_on_lock(True)
+        await self.drop_game()
+        self.plugin.controller.retry_at = 0
+        await self.plugin.sync_games([230410], locked=True)
+        self.assertFalse(self.daemon.pid)
+        await self.plugin.sync_games([230410])
+        self.plugin.controller.resume_after = 0
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+
+    async def test_pause_cancels_retry_until_next_launch(self):
+        await self.drop_game()
+        await self.plugin.pause_game("230410", True)
+        await self.plugin.configure("230410", dict(self.profile, line_id="1"))
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        self.assertIsNone((await self.plugin.panel())["recovering"])
+        await self.plugin.sync_games([])
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+
+    async def test_recovery_toggle_cancels_pending(self):
+        await self.drop_game()
+        await self.plugin.set_auto_recover(False)
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
+        await self.plugin.pause_game("230410", False)
+        self.assertTrue(self.daemon.pid)
+
+    async def test_exit_cancels_retry(self):
+        await self.drop_game()
+        await self.plugin.sync_games([])
+        self.assertIsNone((await self.plugin.panel())["recovering"])
+        self.assertFalse(self.daemon.pid)
+
+    async def test_disabled_profile_cancels_retry(self):
+        await self.drop_game()
+        await self.plugin.configure("230410", dict(self.profile, enabled=False))
+        await self.plugin.sync_games([230410])
+        self.assertIsNone((await self.plugin.panel())["recovering"])
+        self.assertFalse(self.daemon.pid)
+
+    async def test_external_session_during_retry_is_not_taken_over(self):
+        await self.drop_game()
+        self.daemon.pid = 555
+        await self.plugin.sync_games([230410])
+        self.assertEqual(self.daemon.pid, 555)
+        self.daemon.pid = 0
+        await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
+        self.assertFalse(self.daemon.pid)
+
+    async def test_official_stop_or_replacement_is_not_retried(self):
+        await self.plugin.sync_games([230410])
+        self.daemon.pid = 0
+        with patch.object(main, "stopped_by_user", return_value=True):
+            await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
+        await self.plugin.pause_game("230410", False)
+        self.daemon.pid = 9876
+        await self.plugin.sync_games([230410])
+        self.assertEqual(self.daemon.pid, 9876)
+        self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
+
+    async def test_steam_is_not_auto_restarted(self):
+        await self.plugin.set_steam(True)
+        self.daemon.pid = 0
+        await self.plugin.sync_games([])
+        self.assertFalse((await self.plugin.panel())["steam"])
+        self.assertEqual(len(self.daemon.starts), 1)
 
     async def test_prelaunch_and_exit(self):
         await self.plugin.sync_games([], "230410")
