@@ -19,7 +19,7 @@ type State = {
   profiles: Record<string, Profile>; logged_in: boolean; online: boolean; steam: boolean;
   active: string; game: string; line: string; notice: string; paused: string[]; game_active: boolean;
   pid: number; pause_on_lock: boolean; locked: boolean; balance: Balance | null; balance_error: boolean;
-  last_stop: { pid: number; seconds: number | null; locked: boolean } | null;
+  last_stop: { pid: number; seconds: number | null; locked: boolean; balance: Balance | null } | null;
 };
 const panel = callable<[boolean], State>("panel");
 const setPauseOnLock = callable<[boolean], string>("set_pause_on_lock");
@@ -53,6 +53,16 @@ function deduction(seconds: number | null) {
   const minutes = Math.floor(seconds / 60);
   const remainder = seconds % 60;
   return "本次可暂停时长扣减 " + minutes + " 分钟" + (remainder ? " " + remainder + " 秒" : "");
+}
+function sessionToast(title: string, balance: Balance | null, charge?: string) {
+  const body = <div style={{ whiteSpace: "normal", fontVariantNumeric: "tabular-nums" }}>
+    {charge && <div>{charge}</div>}
+    {balance ? <>
+      <div>可暂停剩余 {duration(balance.pausable)}</div>
+      {balance.fixed > 0 && <div>不可暂停剩余 {duration(balance.fixed)}</div>}
+    </> : <div>剩余时长待确认</div>}
+  </div>;
+  toaster.toast({ title, body, icon: <SaiboLogo />, duration: 6000, showToast: true });
 }
 function describe(e: unknown) {
   return (e instanceof Error ? e.message : String(e)).split("\n")[0].slice(0, 150);
@@ -97,12 +107,13 @@ function updateIndicator(current: State) {
   if (!current.online || current.locked) return;
   const changed = current.active !== lastActive || current.pid !== lastPid || (!!current.active && name !== lastName);
   if (lastActive !== undefined && changed) {
+    const balance = current.balance_error ? null : current.balance;
     if (lastActive) {
       const stop = current.last_stop?.pid === lastPid ? current.last_stop : null;
       const reason = stop?.locked ? " 锁屏已暂停" : " 加速已暂停";
-      toast(lastName + reason + (stop ? " · " + deduction(stop.seconds) : ""));
+      sessionToast(lastName + reason, stop ? stop.balance : balance, stop ? deduction(stop.seconds) : undefined);
     }
-    if (current.active) toast(name + " 已开启加速");
+    if (current.active) sessionToast(name + " 已开启加速", balance);
   }
   lastActive = current.active;
   lastName = name;

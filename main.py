@@ -106,6 +106,7 @@ class Controller:
         self.balance = None
         self.balance_error = False
         self.last_stop = None
+        self.external_pid = None
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             self.profiles = saved["profiles"]
@@ -184,8 +185,9 @@ class Controller:
         self.owner = None
         self.save()
         before = previous.get("initial_seconds")
-        self.last_stop = dict(pid=previous["pid"], seconds=None, locked=self.blocked())
+        # A switch can start a different tunnel before the UI reads this receipt.
         after = self.refresh_balance()
+        self.last_stop = dict(pid=previous["pid"], seconds=None, locked=self.blocked(), balance=after)
         if after is None and self.blocked() and before is not None:
             self.last_stop["pending"] = before
         if before is not None and after and before >= after["pausable"]:
@@ -283,6 +285,7 @@ class Controller:
         if not blocked and self.last_stop and "pending" in self.last_stop:
             before = self.last_stop["pending"]
             balance = self.refresh_balance()
+            self.last_stop["balance"] = balance
             if balance and before >= balance["pausable"]:
                 self.last_stop["seconds"] = before - balance["pausable"]
             if balance or time.monotonic() > self.resume_after + 30:
@@ -324,10 +327,12 @@ class Controller:
         try:
             logged = rpc("auth.state").get("logged_in", False)
             state = self.inspect()
+            external = state.get("pid") if logged and not self.owner and state.get("state") == "accelerating" else None
             if not logged:
                 self.balance = None
-            elif refresh_duration:
+            elif refresh_duration or external != self.external_pid:
                 self.refresh_balance()
+            self.external_pid = external
             result.update(online=True, logged_in=logged, steam=self.steam, paused=list(self.paused),
                           game_active=self.game_active(), balance=self.balance,
                           balance_error=self.balance_error, last_stop=self.last_stop)

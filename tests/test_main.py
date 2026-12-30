@@ -178,8 +178,10 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.sync_games([], locked=True)
         await self.plugin.sync_games([], locked=True)
         self.assertFalse(self.daemon.pid)
-        self.assertEqual((await self.plugin.panel())["last_stop"],
-                         dict(pid=pid, seconds=123, locked=True))
+        stopped = await self.plugin.panel()
+        self.assertEqual(stopped["last_stop"],
+                         dict(pid=pid, seconds=123, locked=True, balance=stopped["balance"]))
+        self.assertEqual(stopped["last_stop"]["balance"]["pausable"], 6377)
         await self.plugin.sync_games([])
         self.plugin.controller.resume_after = 0
         await self.plugin.sync_games([])
@@ -225,6 +227,38 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.daemon.pid)
         self.assertEqual((await self.plugin.panel())["paused"], ["230410"])
 
+    async def test_switch_keeps_separate_stop_and_start_balances(self):
+        await self.plugin.set_steam(True)
+        with patch.object(main, "read_duration", side_effect=[
+            dict(pausable=6375, fixed=91, updated=1), dict(pausable=6374, fixed=90, updated=2),
+        ]) as read:
+            await self.plugin.sync_games([230410])
+            snap = await self.plugin.panel()
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(snap["last_stop"]["seconds"], 125)
+        self.assertEqual(snap["last_stop"]["balance"]["pausable"], 6375)
+        self.assertEqual(snap["balance"]["pausable"], 6374)
+        self.assertEqual(snap["balance"]["fixed"], 90)
+
+    async def test_external_balance_only_refreshed_on_transitions(self):
+        self.daemon.pid = 555
+        self.assertEqual((await self.plugin.panel())["balance"]["pausable"], 6500)
+        await self.plugin.panel()
+        self.daemon.seconds = 6300
+        self.daemon.pid = 0
+        self.assertEqual((await self.plugin.panel())["balance"]["pausable"], 6300)
+        await self.plugin.panel()
+        self.assertEqual(sum(m == "user.duration" for m, _ in self.daemon.calls), 2)
+
+    async def test_failed_stop_balance_does_not_reuse_previous_value(self):
+        await self.plugin.set_steam(True)
+        self.daemon.seconds = None
+        await self.plugin.set_steam(False)
+        snap = await self.plugin.panel()
+        self.assertTrue(snap["balance_error"])
+        self.assertIsNone(snap["last_stop"]["balance"])
+        self.assertIsNone(snap["last_stop"]["seconds"])
+
     async def test_manual_balance_refresh_preserves_start_baseline(self):
         await self.plugin.sync_games([230410])
         self.daemon.seconds -= 65
@@ -256,7 +290,9 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.seconds = 6425
         self.plugin.controller.resume_after = 0
         await self.plugin.sync_games([230410])
-        self.assertEqual((await self.plugin.panel())["last_stop"]["seconds"], 75)
+        receipt = (await self.plugin.panel())["last_stop"]
+        self.assertEqual(receipt["seconds"], 75)
+        self.assertEqual(receipt["balance"]["pausable"], 6425)
         self.assertTrue(self.daemon.pid)
 
     async def test_increased_balance_is_not_charged_as_zero(self):
