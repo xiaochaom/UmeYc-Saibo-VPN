@@ -1,11 +1,11 @@
 {
   "name": "UmeYc-Saibo-VPN",
   "author": "xiaochaom",
-  "flags": ["root"],
+  "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["network", "vpn", "saibo"],
-    "description": "Steam Deck 上的赛博加速器客户端。",
+    "description": "使用赛博 SteamOS 后台按游戏自动加速，单独控制 Steam 加速。",
     "image": ""
   }
 }

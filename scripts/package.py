@@ -12,9 +12,7 @@ required = (
     "package.json",
     "main.py",
     "dist/index.js",
-    "bin/sing-box",
     "README.md",
-    "PROGRESS.md",
 )
 for relative in required:
     if not (root / relative).is_file():
