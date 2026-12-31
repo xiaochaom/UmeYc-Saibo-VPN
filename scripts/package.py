@@ -13,6 +13,7 @@ required = (
     "main.py",
     "dist/index.js",
     "README.md",
+    "LICENSE",
 )
 for relative in required:
     if not (root / relative).is_file():
