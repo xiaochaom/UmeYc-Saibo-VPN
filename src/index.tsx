@@ -4,6 +4,7 @@ import {
   PanelSection, PanelSectionRow, QuickAccessTab, Router, TextField, ToggleField, beforePatch, replacePatch, showModal,
 } from "@decky/ui";
 import { useEffect, useState } from "react";
+import { FaCog } from "react-icons/fa";
 import { headerIndicator, SaiboLogo } from "./indicator";
 
 type Game = {
@@ -97,6 +98,7 @@ async function installedGames() {
 // Opening a Steam dialog can unmount the quick access panel.
 const listView = { search: "", limit: 12, focus: "", focusUntil: 0 };
 let editor: ReturnType<typeof showModal> | undefined;
+let settingsEditor: ReturnType<typeof showModal> | undefined;
 let profiles: State["profiles"] = {};
 const indicator = headerIndicator();
 let lastActive: string | undefined;
@@ -133,6 +135,43 @@ async function afterAction(message: unknown) {
   const current = await refresh();
   if (message && (message === current.notice || message === "配置已保存")) toast(String(message));
   return current;
+}
+type SettingsModalProps = { state: State; onChanged: (state: State) => void; closeModal?: () => void };
+function SettingsModal({ state, onChanged, closeModal }: SettingsModalProps) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [pauseOnLock, setPauseOnLockState] = useState(state.pause_on_lock);
+  const [autoRecover, setAutoRecoverState] = useState(state.auto_recover);
+  async function change(kind: "lock" | "recover", value: boolean) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      if (kind === "lock") {
+        await setPauseOnLock(value);
+        setPauseOnLockState(value);
+      } else {
+        await setAutoRecover(value);
+        setAutoRecoverState(value);
+      }
+      onChanged(await refresh());
+    } catch (e) { setError(describe(e)); }
+    finally { setBusy(false); }
+  }
+  return <ModalRoot closeModal={closeModal} onCancel={closeModal} onEscKeypress={closeModal} bCloseAfterOK={false}>
+    <Focusable flow-children="column" style={{ display: "flex", flexDirection: "column", gap: 8,
+      maxHeight: "calc(100vh - 160px)", overflowY: "auto", padding: 6 }}>
+      <DialogHeader>赛博加速设置</DialogHeader>
+      <ToggleField label="锁屏暂停，解锁恢复" bottomSeparator="standard" checked={pauseOnLock} disabled={busy}
+        description="锁屏或系统休眠时暂停加速，解锁后恢复。默认关闭。"
+        onChange={value => void change("lock", value)} />
+      <ToggleField label="异常断线自动恢复" bottomSeparator="standard" checked={autoRecover} disabled={busy}
+        description="游戏仍在运行时自动重连。手动暂停后不会恢复。默认开启。"
+        onChange={value => void change("recover", value)} />
+      {error && <div role="alert" style={{ color: "#ffc28f" }}>{error}</div>}
+      <DialogButton disabled={busy} onClick={closeModal}>关闭</DialogButton>
+    </Focusable>
+  </ModalRoot>;
 }
 type ProfileModalProps = {
   local: Local; options: Game[]; saved?: Profile; matched?: Game;
@@ -270,7 +309,22 @@ function Panel() {
   const info = error || state?.notice;
   const gameKey = state?.recovering || state?.manual || (state?.active !== "steam" && state?.active !== "external" ? state?.active : "");
   const canStart = !state?.game_active && state?.active !== "external" && !state?.locked;
-  const status = <PanelSection title="赛博加速器">
+  function openSettings() {
+    if (!state) return;
+    if (settingsEditor) return;
+    settingsEditor = showModal(<SettingsModal state={state} onChanged={setState} />, undefined, {
+      strTitle: "赛博加速设置", bNeverPopOut: true, fnOnClose: () => { settingsEditor = undefined; },
+    });
+  }
+  const status = <PanelSection>
+    <PanelSectionRow>
+      <Focusable flow-children="row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ fontSize: 18, fontWeight: 600 }}>赛博加速器</div>
+        <DialogButton aria-label="赛博加速设置" disabled={busy} onClick={openSettings} style={{ width: 44, minWidth: 44 }}>
+          <FaCog />
+        </DialogButton>
+      </Focusable>
+    </PanelSectionRow>
     <PanelSectionRow>
       <div style={{ padding: "6px 0", overflowWrap: "anywhere" }}>
         {!state ? "正在连接…" : !state.online ? "后台服务不可用" : !state.logged_in ? "请登录赛博账号" :
@@ -343,18 +397,16 @@ function Panel() {
       </PanelSectionRow>
       <ButtonItem layout="below" bottomSeparator="standard" disabled={busy} onClick={() => void refreshTime()}
         description={state.balance ? "更新于 " + new Date(state.balance.updated * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : ""}>刷新时长</ButtonItem>
-      <ToggleField label="锁屏暂停，解锁恢复" bottomSeparator="standard" checked={state.pause_on_lock} disabled={busy}
-        onChange={value => void run(() => setPauseOnLock(value))} />
-      <ToggleField label="异常断线自动恢复" bottomSeparator="standard" checked={state.auto_recover} disabled={busy}
-        description="游戏仍在运行时自动重连。暂停本局后不再重试。"
-        onChange={value => void run(() => setAutoRecover(value))} />
     </PanelSection>
     <PanelSection title="Steam 加速">
-      <ButtonItem layout="below" disabled={busy || steamLocked}
-        description={state.game_active ? "游戏加速已包含 Steam" : state.profiles.steam?.line_name || "自动推荐线路"}
-        onClick={() => void run(() => setSteam(!state.steam))}>{state.steam ? "暂停 Steam 加速" : "开启 Steam 加速"}</ButtonItem>
-      <ButtonItem layout="below" disabled={busy || steamLocked || !(steamTarget || state.profiles.steam)}
-        onClick={() => edit(steam, steamTarget)}><span data-saibo-entry="steam">选择 Steam 线路</span></ButtonItem>
+      <PanelSectionRow>
+        <Focusable flow-children="row" style={{ display: "flex", gap: 8 }}>
+          <DialogButton style={{ flex: 1, minWidth: 0 }} disabled={busy || steamLocked}
+            onClick={() => void run(() => setSteam(!state.steam))}>{state.steam ? "暂停 Steam 加速" : "开启 Steam 加速"}</DialogButton>
+          <DialogButton style={{ flex: 1, minWidth: 0 }} disabled={busy || steamLocked || !(steamTarget || state.profiles.steam)}
+            onClick={() => edit(steam, steamTarget)}><span data-saibo-entry="steam">选择 Steam 线路</span></DialogButton>
+        </Focusable>
+      </PanelSectionRow>
     </PanelSection>
     {!!configured.length && <PanelSection title="已配置游戏">
       {configured.map(([key, p]) => <PanelSectionRow key={key}>
@@ -471,6 +523,8 @@ function watchGames() {
     disposed = true;
     editor?.Close();
     editor = undefined;
+    settingsEditor?.Close();
+    settingsEditor = undefined;
     indicator("");
     lastActive = undefined;
     window.clearInterval(timer);
