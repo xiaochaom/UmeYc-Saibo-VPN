@@ -320,8 +320,9 @@ function Panel() {
     <PanelSectionRow>
       <Focusable flow-children="row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <div style={{ fontSize: 18, fontWeight: 600 }}>赛博加速器</div>
-        <DialogButton aria-label="赛博加速设置" disabled={busy} onClick={openSettings} style={{ width: 44, minWidth: 44 }}>
-          <FaCog />
+        <DialogButton aria-label="赛博加速设置" disabled={busy} onClick={openSettings}
+          style={{ width: 44, minWidth: 44, height: 44, padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <FaCog style={{ display: "block", margin: 0 }} />
         </DialogButton>
       </Focusable>
     </PanelSectionRow>
@@ -401,10 +402,10 @@ function Panel() {
     <PanelSection title="Steam 加速">
       <PanelSectionRow>
         <Focusable flow-children="row" style={{ display: "flex", gap: 8 }}>
-          <DialogButton style={{ flex: 1, minWidth: 0 }} disabled={busy || steamLocked}
-            onClick={() => void run(() => setSteam(!state.steam))}>{state.steam ? "暂停 Steam 加速" : "开启 Steam 加速"}</DialogButton>
-          <DialogButton style={{ flex: 1, minWidth: 0 }} disabled={busy || steamLocked || !(steamTarget || state.profiles.steam)}
-            onClick={() => edit(steam, steamTarget)}><span data-saibo-entry="steam">选择 Steam 线路</span></DialogButton>
+          <DialogButton style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap" }} disabled={busy || steamLocked}
+            onClick={() => void run(() => setSteam(!state.steam))}>{state.steam ? "暂停加速" : "开启加速"}</DialogButton>
+          <DialogButton style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap" }} disabled={busy || steamLocked || !(steamTarget || state.profiles.steam)}
+            onClick={() => edit(steam, steamTarget)}><span data-saibo-entry="steam">选择线路</span></DialogButton>
         </Focusable>
       </PanelSectionRow>
     </PanelSection>
