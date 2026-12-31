@@ -20,6 +20,7 @@ type State = {
   active: string; game: string; line: string; notice: string; paused: string[]; game_active: boolean;
   pid: number; pause_on_lock: boolean; locked: boolean; balance: Balance | null; balance_error: boolean;
   auto_recover: boolean; recovering: string | null;
+  manual: string | null; manual_seen: boolean; recent: string[];
   last_stop: { pid: number; seconds: number | null; locked: boolean; balance: Balance | null } | null;
 };
 const panel = callable<[boolean], State>("panel");
@@ -29,6 +30,7 @@ const loadCatalog = callable<[], Game[]>("games");
 const loadLines = callable<[Game], Line[]>("routes");
 const configure = callable<[string, Profile | null], string>("configure");
 const setSteam = callable<[boolean], string>("set_steam");
+const startGame = callable<[string, Profile | null], string>("start_game");
 const pauseGame = callable<[string, boolean], string>("pause_game");
 const syncGames = callable<[number[], string | null, boolean], string>("sync_games");
 const sendCode = callable<[string], void>("send_code");
@@ -134,9 +136,10 @@ async function afterAction(message: unknown) {
 }
 type ProfileModalProps = {
   local: Local; options: Game[]; saved?: Profile; matched?: Game;
+  canStart: boolean;
   onSaved: (state: State) => void; closeModal?: () => void;
 };
-function ProfileModal({ local, options, saved, matched, onSaved, closeModal }: ProfileModalProps) {
+function ProfileModal({ local, options, saved, matched, canStart, onSaved, closeModal }: ProfileModalProps) {
   const isSteam = local.key === steam.key;
   const [game, setGame] = useState(saved?.game || matched);
   const [enabled, setEnabled] = useState(saved?.enabled ?? true);
@@ -168,12 +171,13 @@ function ProfileModal({ local, options, saved, matched, onSaved, closeModal }: P
     setError("");
     setGame(next);
   }
-  async function save(profile: Profile | null) {
+  const draft = game ? { name: local.name, game, enabled, line_id: line.id, line_name: line.name } : null;
+  async function save(profile: Profile | null, start = false) {
     if (saving) return;
     setSaving(true);
     setError("");
     let message: string;
-    try { message = await configure(local.key, profile); }
+    try { message = start ? await startGame(local.key, profile) : await configure(local.key, profile); }
     catch (e) { setError(describe(e)); setSaving(false); return; }
     // A failed status refresh must not prompt a second write.
     try { onSaved(await afterAction(message || (profile ? "配置已保存" : ""))); }
@@ -201,10 +205,11 @@ function ProfileModal({ local, options, saved, matched, onSaved, closeModal }: P
       {!isSteam && <ToggleField label="自动加速" checked={enabled} disabled={saving} bottomSeparator="standard"
         description="启动游戏时加速，退出后停止" onChange={setEnabled} />}
       {error && <div role="alert" style={{ color: "#ffc28f" }}>{error}</div>}
+      {!isSteam && canStart && <DialogButton disabled={saving || !draft}
+        onClick={() => void save(draft, true)}>保存并立即加速</DialogButton>}
       <Focusable flow-children="row" style={{ display: "flex", gap: 10 }}>
-        <DialogButton style={button} disabled={saving || !game} onClick={() => game && void save({
-          name: local.name, game, enabled, line_id: line.id, line_name: line.name,
-        })}>{saving ? "正在保存…" : "保存配置"}</DialogButton>
+        <DialogButton style={button} disabled={saving || !draft} onClick={() => void save(draft)}>
+          {saving ? "正在保存…" : "保存配置"}</DialogButton>
         <DialogButton style={button} disabled={saving} onClick={cancel}>取消</DialogButton>
       </Focusable>
       {saved && !isSteam && <DialogButton disabled={saving} onClick={() => void save(null)}>移除配置</DialogButton>}
@@ -263,7 +268,8 @@ function Panel() {
     if (!busy && state?.logged_in && listView.focus && !editor) restoreFocus();
   }, [busy, state, games]);
   const info = error || state?.notice;
-  const gameKey = state?.recovering || (state?.active !== "steam" && state?.active !== "external" ? state?.active : "");
+  const gameKey = state?.recovering || state?.manual || (state?.active !== "steam" && state?.active !== "external" ? state?.active : "");
+  const canStart = !state?.game_active && state?.active !== "external" && !state?.locked;
   const status = <PanelSection title="赛博加速器">
     <PanelSectionRow>
       <div style={{ padding: "6px 0", overflowWrap: "anywhere" }}>
@@ -271,12 +277,14 @@ function Panel() {
           state.active ? <><b style={{ color: "#96e8bf" }}>{state.game} 加速中</b>
             <div>{state.line}{state.active === "external" && " · 外部会话"}</div></> :
             state.recovering ? "正在恢复 " + state.profiles[state.recovering]?.name + " 加速…" : "当前未加速"}
+        {state?.manual && !state.manual_seen && state.active === state.manual &&
+          <div style={{ marginTop: 6 }}>游戏尚未启动，加速正在计时。不玩时请手动暂停。</div>}
         {info && <div role="alert" style={{ color: "#ffc28f", marginTop: 6 }}>{info}</div>}
       </div>
     </PanelSectionRow>
     {gameKey && <ButtonItem disabled={busy} layout="below"
       onClick={() => void run(() => pauseGame(gameKey, true))}>暂停本局加速</ButtonItem>}
-    {state?.paused.map(key => <ButtonItem key={key} disabled={busy} layout="below" onClick={() => void run(() => pauseGame(key, false))}>
+    {state?.paused.map(key => <ButtonItem key={key} disabled={busy || !canStart} layout="below" onClick={() => void run(() => pauseGame(key, false))}>
       恢复 {state.profiles[key]?.name} 加速
     </ButtonItem>)}
   </PanelSection>;
@@ -299,7 +307,7 @@ function Panel() {
     if (editor) return;
     listView.focus = "";
     editor = showModal(<ProfileModal local={local} saved={state?.profiles[local.key]} matched={matched}
-      options={options} onSaved={setState} />, undefined, {
+      options={options} canStart={canStart} onSaved={setState} />, undefined, {
       strTitle: local.name + " · 加速设置", bNeverPopOut: true,
       fnOnClose: () => {
         editor = undefined;
@@ -317,7 +325,10 @@ function Panel() {
     });
   }
 
-  const configured = Object.entries(state.profiles).filter(([key]) => key !== "steam");
+  // Integer-like Steam IDs are enumerated numerically by JavaScript.
+  const recent = new Map((state.recent || []).map((key, index) => [key, index]));
+  const configured = Object.entries(state.profiles).filter(([key]) => key !== "steam")
+    .sort(([a], [b]) => (recent.get(a) ?? recent.size) - (recent.get(b) ?? recent.size));
   const available = games.filter(g => !state.profiles[g.key] && norm(g.name).includes(norm(search)))
     .map(local => ({ local, game: options.find(g => match(local.name, g)) }))
     .sort((a, b) => Number(!!b.game) - Number(!!a.game) || a.local.name.localeCompare(b.local.name, "zh"));
@@ -346,9 +357,24 @@ function Panel() {
         onClick={() => edit(steam, steamTarget)}><span data-saibo-entry="steam">选择 Steam 线路</span></ButtonItem>
     </PanelSection>
     {!!configured.length && <PanelSection title="已配置游戏">
-      {configured.map(([key, p]) => <ButtonItem key={key} layout="below" disabled={busy}
-        description={(p.enabled ? "自动" : "已停用") + " · " + label(p.game) + " · " + (p.line_name || "推荐线路")}
-        onClick={() => edit({ key, name: p.name })}><span data-saibo-entry={key}>{p.name}</span></ButtonItem>)}
+      {configured.map(([key, p]) => <PanelSectionRow key={key}>
+        <div style={{ padding: "8px 0" }}>
+          <Focusable flow-children="row" style={{ display: "flex", gap: 8 }}>
+            <DialogButton disabled={busy} style={{ flex: 1, minWidth: 0, textAlign: "left" }}
+              onClick={() => edit({ key, name: p.name })}>
+              <span data-saibo-entry={key} style={{ display: "block", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{p.name}</span>
+            </DialogButton>
+            <DialogButton disabled={busy || (gameKey !== key && !canStart)} style={{ width: "auto", minWidth: 72 }}
+              onClick={() => void run(() => gameKey === key ? pauseGame(key, true) :
+                state.paused.includes(key) ? pauseGame(key, false) : startGame(key, null))}>
+              {gameKey === key ? "暂停" : state.paused.includes(key) ? "恢复" : "加速"}
+            </DialogButton>
+          </Focusable>
+          <div style={{ marginTop: 5, fontSize: 13, opacity: 0.8, overflowWrap: "anywhere" }}>
+            {(p.enabled ? "自动" : "手动") + " · " + label(p.game) + " · " + (p.line_name || "推荐线路")}
+          </div>
+        </div>
+      </PanelSectionRow>)}
     </PanelSection>}
     <PanelSection title={"本地游戏 · " + games.length}>
       <TextField label="搜索本地游戏" value={search} bShowClearAction onChange={e => {

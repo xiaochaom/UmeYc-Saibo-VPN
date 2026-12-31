@@ -69,6 +69,120 @@ class DeckyTests(unittest.IsolatedAsyncioTestCase):
         self.profile = dict(name="Warframe", game=self.daemon.targets[0])
         await self.plugin.configure("230410", self.profile)
 
+    async def test_manual_before_launch_then_exit(self):
+        await self.plugin.start_game("230410", dict(self.profile, enabled=False, line_id="1"))
+        pid = self.daemon.pid
+        self.assertTrue(pid)
+        self.assertEqual(self.daemon.starts[0]["line_id"], "1")
+        await self.plugin.sync_games([])
+        self.assertEqual(self.daemon.pid, pid)
+        self.assertFalse((await self.plugin.panel())["manual_seen"])
+        await self.plugin.sync_games([230410])
+        self.assertTrue((await self.plugin.panel())["manual_seen"])
+        self.assertEqual(self.daemon.pid, pid)
+        await self.plugin.sync_games([])
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        self.assertFalse((await self.plugin.panel())["profiles"]["230410"]["enabled"])
+
+    async def test_manual_prestart_pause_and_steam_exclusion(self):
+        await self.plugin.set_steam(True)
+        await self.plugin.start_game("230410")
+        self.assertEqual([s["game_id"] for s in self.daemon.starts], ["1199", "30"])
+        with self.assertRaises(main.ServiceError):
+            await self.plugin.set_steam(True)
+        await self.plugin.pause_game("230410", True)
+        await self.plugin.sync_games([])
+        self.assertFalse(self.daemon.pid)
+        self.assertFalse((await self.plugin.panel())["steam"])
+        self.assertFalse((await self.plugin.panel())["paused"])
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+
+    async def test_manual_running_pause_resume_and_stale_resume(self):
+        await self.plugin.configure("230410", dict(self.profile, enabled=False))
+        await self.plugin.sync_games([230410])
+        await self.plugin.start_game("230410")
+        await self.plugin.pause_game("230410", True)
+        await self.plugin.sync_games([230410])
+        self.assertFalse(self.daemon.pid)
+        await self.plugin.pause_game("230410", False)
+        self.assertTrue(self.daemon.pid)
+        await self.plugin.sync_games([])
+        with self.assertRaises(main.ServiceError):
+            await self.plugin.pause_game("230410", False)
+        self.assertFalse(self.daemon.pid)
+
+    async def test_manual_does_not_override_external_or_another_game(self):
+        self.daemon.pid = 123
+        with self.assertRaises(main.ServiceError):
+            await self.plugin.start_game("230410")
+        self.assertEqual(self.daemon.pid, 123)
+        self.daemon.pid = 0
+        await self.plugin.sync_games([230410])
+        with self.assertRaises(main.ServiceError):
+            await self.plugin.start_game("5", dict(name="ZZZ", game=self.daemon.targets[2]))
+        self.assertEqual(len(self.daemon.starts), 1)
+        self.assertNotIn("5", (await self.plugin.panel())["profiles"])
+
+    async def test_recent_success_order_persists_and_removes(self):
+        await self.plugin.configure("5", dict(name="ZZZ", game=self.daemon.targets[2]))
+        self.assertEqual((await self.plugin.panel())["recent"], [])
+        await self.plugin.sync_games([230410])
+        await self.plugin.sync_games([])
+        await self.plugin.start_game("5")
+        await self.plugin.pause_game("5", True)
+        await self.plugin.configure("230410", dict(self.profile, line_id="1"))
+        await self.plugin.set_steam(True)
+        await self.plugin.set_steam(False)
+        self.assertEqual((await self.plugin.panel())["recent"], ["5", "230410"])
+        await self.plugin.start_game("230410")
+        await self.plugin.sync_games([230410])
+        await self.plugin._main()
+        await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["recent"], ["230410", "5"])
+        await self.plugin.sync_games([])
+        self.assertFalse(self.daemon.pid)
+        await self.plugin.configure("230410", None)
+        self.assertEqual((await self.plugin.panel())["recent"], ["5"])
+
+    async def test_manual_failure_does_not_reorder_or_retry(self):
+        self.daemon.online = False
+        with self.assertRaises(main.ServiceError):
+            await self.plugin.start_game("230410")
+        self.daemon.online = True
+        await self.plugin.sync_games([])
+        snap = await self.plugin.panel()
+        self.assertFalse(snap["manual"])
+        self.assertFalse(snap["recent"])
+        self.assertFalse(self.daemon.pid)
+
+    async def test_manual_lock_and_recovery_while_running(self):
+        await self.plugin.set_pause_on_lock(True)
+        await self.plugin.start_game("230410", dict(self.profile, enabled=False))
+        await self.plugin.sync_games([230410])
+        await self.plugin.sync_games([230410], locked=True)
+        self.assertFalse(self.daemon.pid)
+        await self.plugin.sync_games([230410])
+        self.plugin.controller.resume_after = 0
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+        self.daemon.pid = 0
+        await self.plugin.sync_games([230410])
+        self.assertEqual((await self.plugin.panel())["recovering"], "230410")
+        self.plugin.controller.retry_at = 0
+        await self.plugin.sync_games([230410])
+        self.assertTrue(self.daemon.pid)
+        await self.plugin.configure("230410", None)
+        self.assertFalse(self.daemon.pid)
+
+    async def test_manual_external_stop_before_launch_stays_idle(self):
+        await self.plugin.start_game("230410")
+        self.daemon.pid = 0
+        await self.plugin.sync_games([])
+        self.assertIsNone((await self.plugin.panel())["manual"])
+        self.assertEqual(len(self.daemon.starts), 1)
+
     async def drop_game(self):
         await self.plugin.sync_games([230410])
         self.assertTrue(self.daemon.pid)
