@@ -2,7 +2,7 @@
 
 在 SteamOS 游戏模式下，用 Decky 侧栏管理赛博加速。给游戏选好区服和线路后，从 Steam 启动游戏即可自动加速，退出游戏后自动暂停。也可以单独开启或暂停 Steam 加速。
 
-插件使用赛博官方后台 `acceld`，无需保持官方图形界面打开。当前插件版本为 `1.1.7`，已在赛博 SteamOS 生产版 `1.0.2` 上验证。
+插件使用赛博官方后台 `acceld`，无需保持官方图形界面打开。
 
 ## 开源协议
 
@@ -14,9 +14,17 @@
 
 插件依赖赛博官方 SteamOS 客户端提供的 `acceld` 后台服务。请先安装官方客户端，再安装本插件。
 
-1. 打开[赛博官方下载页面](https://www.saibo.com/download.html)，下载适用于 SteamOS 的赛博加速器安装包。
-2. 将安装包传到 win5，切换到桌面模式后运行安装程序，按官方安装向导完成安装。
-3. 安装完成后确认后台服务正在运行。可以在终端执行 `systemctl is-active acceld.service`，看到 `active` 即可。若服务未运行，执行 `sudo systemctl start acceld.service`。
+1. 打开[赛博官方下载页面](https://www.saibo.com/download.html)，下载适用于 SteamOS 的赛博加速器 `.run` 安装包。文件名以官方下载页面当前提供的版本为准，README 不固定具体版本号。
+2. 将 `.run` 文件传到 win5，切换到桌面模式，打开终端并进入文件所在目录。假设文件在 `~/Downloads`，执行：
+
+   ```bash
+   cd ~/Downloads
+   chmod +x ./saibo-accel-*-steamos-amd64-prod.run
+   ./saibo-accel-*-steamos-amd64-prod.run install
+   ```
+
+   如果通配符匹配到多个安装包，请把命令中的文件名替换成官方下载的完整文件名。安装程序会在需要时请求管理员权限，按终端提示确认即可。桌面模式下不建议直接双击 `.run` 文件。
+3. 安装完成后确认后台服务正在运行。执行 `systemctl is-active acceld.service`，看到 `active` 即可。若服务未运行，执行 `sudo systemctl start acceld.service`。
 4. 如果希望开机后插件可以直接自动加速，建议在系统设置中保留 `acceld.service` 的开机自启。插件使用官方后台服务和登录状态，不要求赛博图形界面一直打开。
 
 ## 安装与登录
